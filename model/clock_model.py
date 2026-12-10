@@ -41,7 +41,10 @@ class Relay:
             elif T>=s.settle_end: s.state='NORMAL'
             if s.var!='m_prune_settle': return
         if s.var=='m_hwmwall' and susp: s.disk['hwm']=max(s.disk['hwm'],wall)
-        if susp and s.var!='m_prune_settle': return
+        if susp and s.var!='m_prune_settle':
+            # R11-M1: while the wall is suspect the relay keeps its safe_now; that high-water is made durable so a restart cannot fall back to an older hwm
+            if s.state=='NORMAL' and s.var!='m_nosuspect_hwm': s.disk['hwm']=max(s.disk['hwm'],s.safe(T))
+            return
         sn=s.safe(T)
         if not susp or s.var=='m_prune_settle': s.disk['hwm']=max(s.disk['hwm'],sn) if s.state=='NORMAL' else s.disk['hwm']
         for k,u in list(s.mem.items()):
@@ -94,7 +97,7 @@ def run(args, log=None, deliver_p=0.3):
                     taint=True; off=rng.choice([20*H,400*D,-400*D,-20*H]); revert=(T+rng.choice([H,10*H,D,3*D]),0); fix_at=None   # -2d/-3d 'synced' faults = documented residual, excluded
                 elif err: off=err; fix_at=T+rng.choice([2*MIN,3*MIN,15*MIN,H]); revert=None
                 synced = fix_at is None
-                if synced and abs(off)>MARGIN: taint=True      # boot with a wall clock that is wrong but claims synced = documented residual
+                if synced and abs(off)>MARGIN and (disk['hwm'] is None or T+off>=disk['hwm']-MARGIN): taint=True      # boot with a wrong wall that claims synced AND is adopted = documented residual
                 if log is not None: flush()
                 r.start(T-lag,T+off,synced); prev_sn=None
                 if log is not None: log.append(['start',T-lag,T+off,synced,snap(r)])
@@ -103,7 +106,7 @@ def run(args, log=None, deliver_p=0.3):
                 pz=rng.choice([H,10*H,D,3*D]); T+=pz; lag+=pz; taint=True
             if T>end: break
         log_tick(T-lag,off+lag,synced)   # before the tick: a flush then snapshots the state after the previous batch
-        if r.up and r.state in ('WAITSYNC','BACK') and synced and abs(off)>MARGIN: taint=True   # adopting a wrong-but-'synced' wall clock = documented residual
+        if r.up and r.state in ('WAITSYNC','BACK') and synced and abs(off)>MARGIN and T+off>=disk['hwm']-MARGIN: taint=True   # adopting a wrong-but-'synced' wall clock = documented residual
         r.tick(T-lag,T+off,synced,rng)
         if r.up:                                     # I4: safe_now never decreases inside one process
             sn_=r.safe(T-lag)

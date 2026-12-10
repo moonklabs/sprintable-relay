@@ -103,7 +103,13 @@ impl<D: Durable> RevClock<D> {
             }
             return;
         }
-        if susp { return; }
+        if susp {
+            // R11-M1: the wall is suspect, so nothing else moves, but the relay's own safe_now high-water is made
+            // durable (a restart must not fall back to an older hwm and resurrect an earlier, lower safe_now).
+            let h = self.disk.hwm().unwrap();
+            self.disk.set_hwm(h.max(sn));
+            return;
+        }
         sn = self.safe_now(t);
         let h = self.disk.hwm().unwrap();
         self.disk.set_hwm(h.max(sn)); // I3: only from a non-suspect safe_now, only in NORMAL
