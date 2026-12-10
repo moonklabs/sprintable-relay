@@ -1,0 +1,25 @@
+[package]
+name = "relay-server"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "relay"
+path = "src/main.rs"
+
+[dependencies]
+relay-proto = { path = "../relay-proto" }
+relay-core = { path = "../relay-core" }
+relay-clock = { path = "../relay-clock" }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "io-util", "sync", "macros", "signal"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+httparse = "1"
+getrandom = "0.3"
+hex.workspace = true
+
+[dev-dependencies]
+p256.workspace = true
+sha2.workspace = true
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }

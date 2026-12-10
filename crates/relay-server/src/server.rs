@@ -1,0 +1,338 @@
+use crate::http::{self, Head};
+use futures_util::{SinkExt, StreamExt};
+use relay_core::control::{Admit, CloseKind, ControlSession, Ctx, Event, Policy};
+use relay_core::host::{AdmitReq, HostEntry, Refuse};
+use relay_core::ptoken::ip_prefix;
+use relay_proto as p;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame, Role, WebSocketConfig};
+use tokio_tungstenite::tungstenite::{handshake::derive_accept_key, Message};
+use tokio_tungstenite::WebSocketStream;
+
+pub trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
+pub type Ws = WebSocketStream<Box<dyn Io>>;
+
+pub const MAX_MESSAGE: usize = 65_540;
+
+#[derive(Clone)]
+pub struct Config {
+    pub aud: [u8; 32],
+    pub max_token_ttl_s: u32,
+    pub max_pipes: u16,
+    pub pow_bits: u8,
+    pub max_hosts: usize,
+    /// first app message must have one of these exact lengths (M1 / P1)
+    pub first_msg_lens: Vec<usize>,
+    pub head_wait: Duration,
+    pub c2_wait: Duration,
+    pub c8_wait: Duration,
+    pub a2_wait: Duration,
+    pub claim_wait: Duration,
+    pub refusal_delay: Duration,
+    pub half_open: Duration,
+    pub idle: Duration,
+    pub max_pipe_life: Duration,
+}
+impl Config {
+    pub fn new(aud: [u8; 32]) -> Config {
+        Config { aud, max_token_ttl_s: 2_592_000, max_pipes: 8, pow_bits: 0, max_hosts: 100_000, first_msg_lens: vec![125, 51],
+            head_wait: Duration::from_secs(5), c2_wait: Duration::from_secs(5), c8_wait: Duration::from_secs(5), a2_wait: Duration::from_secs(3),
+            claim_wait: Duration::from_secs(5), refusal_delay: Duration::from_millis(300), half_open: Duration::from_secs(15),
+            idle: Duration::from_secs(60), max_pipe_life: Duration::from_secs(24 * 3600) }
+    }
+}
+
+struct SlotCtl { close: watch::Sender<bool>, handoff: Option<oneshot::Sender<Ws>> }
+
+struct HostInner {
+    control: ControlSession,
+    entry: HostEntry,
+    ctl_tx: mpsc::UnboundedSender<Vec<u8>>,
+    kill: watch::Sender<bool>,
+    slots: HashMap<[u8; 16], SlotCtl>,
+}
+
+pub struct GrantedConn { pub conn_id: [u8; 16] }
+type HostId = [u8; 32];
+type ConnId = [u8; 16];
+
+#[derive(Default)]
+pub struct Metrics {
+    pub control_open: AtomicU64, pub pipes_established: AtomicU64, pub a2_refused: AtomicU64, pub a2_admitted: AtomicU64,
+    pub claims_failed: AtomicU64, pub pipes_open: AtomicU64,
+}
+
+pub struct Relay {
+    pub cfg: Config,
+    hosts: Mutex<HashMap<HostId, Arc<Mutex<HostInner>>>>,
+    conns: Mutex<HashMap<ConnId, HostId>>,
+    start: Instant,
+    wall0_ms: u64,
+    pub metrics: Metrics,
+}
+
+fn rand(b: &mut [u8]) { getrandom::fill(b).expect("os randomness"); }
+
+fn ws_config() -> WebSocketConfig {
+    WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE))
+}
+
+async fn close_normal(ws: &mut Ws) {
+    let _ = ws.send(Message::Close(Some(CloseFrame { code: CloseCode::Normal, reason: "".into() }))).await;
+}
+
+fn hex32(s: &str) -> Option<[u8; 32]> { let v = hex::decode(s).ok()?; v.try_into().ok() }
+fn hex16(s: &str) -> Option<[u8; 16]> { let v = hex::decode(s).ok()?; v.try_into().ok() }
+
+impl Relay {
+    pub fn new(cfg: Config, wall_now_ms: u64) -> Arc<Relay> {
+        Arc::new(Relay { cfg, hosts: Mutex::new(HashMap::new()), conns: Mutex::new(HashMap::new()), start: Instant::now(), wall0_ms: wall_now_ms, metrics: Metrics::default() })
+    }
+    /// stand-in for `safe_now`: wall time at start plus monotonic elapsed (the durable revocation clock replaces this).
+    pub fn now_ms(&self) -> u64 { self.wall0_ms + self.start.elapsed().as_millis() as u64 }
+    pub fn mono_ms(&self) -> u64 { self.start.elapsed().as_millis() as u64 }
+    pub fn host_count(&self) -> usize { self.hosts.lock().unwrap().len() }
+
+    /// Serve one accepted TCP (or TLS) stream.
+    pub async fn handle(self: Arc<Self>, mut io: Box<dyn Io>, ip: IpAddr) {
+        let head = match http::read_head(&mut io, self.cfg.head_wait).await { Ok(h) => h, Err(_) => { let _ = io.write_all(http::NOT_FOUND).await; return; } };
+        self.route(io, head, ip).await;
+    }
+
+    async fn route(self: Arc<Self>, mut io: Box<dyn Io>, head: Head, ip: IpAddr) {
+        let path = head.path.split('?').next().unwrap_or("").to_string();
+        let kind = if path == "/r/v1/host" { 0 }
+            else if let Some(h) = path.strip_prefix("/r/v1/a/") { if hex32(h).is_some() { 1 } else { 9 } }
+            else if let Some(c) = path.strip_prefix("/r/v1/h/") { if hex16(c).is_some() { 2 } else { 9 } }
+            else { 9 };
+        if kind == 9 {
+            let resp = match path.as_str() {
+                "/health" => http::ok_text("ok\n", "text/plain"),
+                "/ready" => http::ok_text("ready\n", "text/plain"),
+                "/metrics" => http::ok_text(&self.render_metrics(), "text/plain; version=0.0.4"),
+                _ => http::NOT_FOUND.to_vec(),
+            };
+            let _ = io.write_all(&resp).await; let _ = io.shutdown().await; return;
+        }
+        if !head.upgrade_ws { let _ = io.write_all(http::NOT_FOUND).await; return; }
+        // the host data door accepts the upgrade only for a conn_id we issued and that is still waiting (spec §1.4)
+        let host_conn = if kind == 2 {
+            let cid = hex16(path.strip_prefix("/r/v1/h/").unwrap()).unwrap();
+            match self.lookup_waiting(&cid) { Some(h) => Some((cid, h)), None => { let _ = io.write_all(http::NOT_FOUND).await; return; } }
+        } else { None };
+        let accept = derive_accept_key(head.ws_key.as_ref().unwrap().as_bytes());
+        if io.write_all(&http::switching(&accept)).await.is_err() { return; }
+        let ws = WebSocketStream::from_raw_socket(io, Role::Server, Some(ws_config())).await;
+        match kind {
+            0 => self.control_door(ws, ip).await,
+            1 => { let hid = hex32(path.strip_prefix("/r/v1/a/").unwrap()).unwrap(); self.app_door(ws, hid, ip).await }
+            _ => { let (cid, h) = host_conn.unwrap(); self.host_door(ws, cid, h).await }
+        }
+    }
+
+    fn lookup_waiting(&self, cid: &ConnId) -> Option<Arc<Mutex<HostInner>>> {
+        let hid = *self.conns.lock().unwrap().get(cid)?;
+        let h = self.hosts.lock().unwrap().get(&hid)?.clone();
+        let ok = h.lock().unwrap().entry.expected_cap(cid).is_some();
+        if ok { Some(h) } else { None }
+    }
+
+    pub fn render_metrics(&self) -> String {
+        let m = &self.metrics;
+        let g = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        format!("relay_hosts {}\nrelay_pipes_open {}\nrelay_pipes_established_total {}\nrelay_a2_admitted_total {}\nrelay_a2_refused_total {}\nrelay_claims_failed_total {}\n",
+            self.host_count(), g(&m.pipes_open), g(&m.pipes_established), g(&m.a2_admitted), g(&m.a2_refused), g(&m.claims_failed))
+    }
+
+    // ---- host control door ---------------------------------------------------------------------------
+    async fn control_door(self: Arc<Self>, mut ws: Ws, _ip: IpAddr) {
+        let mut nonce = [0u8; 32]; rand(&mut nonce);
+        let (session, c1) = ControlSession::new(self.cfg.aud, nonce, self.now_ms(), self.cfg.pow_bits,
+            Policy { max_token_ttl_s: self.cfg.max_token_ttl_s, max_pipes: self.cfg.max_pipes });
+        if ws.send(Message::binary(c1)).await.is_err() { return; }
+        let mut local = Some(session);
+        let mut shared: Option<Arc<Mutex<HostInner>>> = None;
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (kill_tx, mut kill_rx) = watch::channel(false);
+        let mut ctl_tx = Some(ctl_tx); let mut kill_tx = Some(kill_tx);
+        loop {
+            let wait = if shared.is_none() { self.cfg.c2_wait } else if shared.as_ref().map_or(false, |h| h.lock().unwrap().control.phase() == relay_core::control::Phase::Open) { Duration::from_secs(3600) } else { self.cfg.c8_wait };
+            let msg = tokio::select! {
+                m = tokio::time::timeout(wait, ws.next()) => match m { Ok(Some(Ok(m))) => m, _ => break },
+                f = ctl_rx.recv() => { match f { Some(f) => { if ws.send(Message::binary(f)).await.is_err() { break; } continue; } None => break } }
+                _ = kill_rx.changed() => break,
+            };
+            let bytes = match msg {
+                Message::Binary(b) => b,
+                Message::Ping(_) => { let _ = ws.flush().await; continue; }
+                Message::Pong(_) => continue,
+                _ => break,
+            };
+            let now = self.now_ms();
+            let count = self.host_count();
+            let max_hosts = self.cfg.max_hosts;
+            let step = {
+                let mut admit = move |_: &[u8; 32]| if count >= max_hosts { Admit::Full { retry_after_s: 60 } } else { Admit::Ok };
+                let mut ctx = Ctx { now_ms: now, required_pow_bits: self.cfg.pow_bits, admit: &mut admit };
+                if let Some(s) = local.as_mut() { s.on_binary(&bytes, &mut ctx) }
+                else { let h = shared.as_ref().unwrap(); h.lock().unwrap().control.on_binary(&bytes, &mut ctx) }
+            };
+            for f in step.send { if ws.send(Message::binary(f)).await.is_err() { self.finish_control(&shared); return; } }
+            for ev in step.events {
+                match ev {
+                    Event::Registered { host_id } => {
+                        let session = local.take().unwrap();
+                        let inner = Arc::new(Mutex::new(HostInner { control: session, entry: HostEntry::new(self.cfg.max_pipes as usize),
+                            ctl_tx: ctl_tx.take().unwrap(), kill: kill_tx.take().unwrap(), slots: HashMap::new() }));
+                        let old = self.hosts.lock().unwrap().insert(host_id, inner.clone());
+                        if let Some(old) = old { self.shutdown_host(&old); }
+                        shared = Some(inner);
+                    }
+                    Event::Open { .. } => { self.metrics.control_open.fetch_add(1, Ordering::Relaxed); }
+                    Event::Revoke { app_key_hash } => if let Some(h) = &shared { let mut g = h.lock().unwrap(); let ids = g.entry.close_for_app_key(&app_key_hash); Self::signal(&mut g, &ids); }
+                    Event::Reject { conn_id } => if let Some(h) = &shared { let mut g = h.lock().unwrap(); g.entry.closed(&conn_id); Self::signal(&mut g, &[conn_id]); }
+                    Event::Paired { conn_id } => if let Some(h) = &shared { h.lock().unwrap().entry.paired(&conn_id); }
+                }
+            }
+            match step.close {
+                Some(CloseKind::Silent) => break,
+                Some(CloseKind::AfterFloor) => { tokio::time::sleep(self.cfg.refusal_delay).await; break; }
+                None => {}
+            }
+        }
+        self.finish_control(&shared);
+        close_normal(&mut ws).await;
+    }
+
+    fn signal(g: &mut HostInner, ids: &[ConnId]) { for c in ids { if let Some(s) = g.slots.get(c) { let _ = s.close.send(true); } } }
+
+    /// control connection ended or was replaced: every slot of that host closes, the host leaves the table.
+    fn shutdown_host(&self, h: &Arc<Mutex<HostInner>>) {
+        let g = h.lock().unwrap();
+        for s in g.slots.values() { let _ = s.close.send(true); }
+        let _ = g.kill.send(true);
+        if let Some(hid) = g.control.host_id() {
+            let mut hosts = self.hosts.lock().unwrap();
+            if hosts.get(&hid).map_or(false, |cur| Arc::ptr_eq(cur, h)) { hosts.remove(&hid); }
+        }
+    }
+    fn finish_control(&self, shared: &Option<Arc<Mutex<HostInner>>>) { if let Some(h) = shared { self.shutdown_host(h); } }
+
+    // ---- app door ------------------------------------------------------------------------------------
+    async fn app_door(self: Arc<Self>, mut ws: Ws, host_id: HostId, ip: IpAddr) {
+        let mut nonce = [0u8; 32]; rand(&mut nonce);
+        if ws.send(Message::binary(p::a1(&nonce, self.now_ms()))).await.is_err() { return; }
+        let a2 = match tokio::time::timeout(self.cfg.a2_wait, ws.next()).await { Ok(Some(Ok(Message::Binary(b)))) => b, _ => { close_normal(&mut ws).await; return; } };
+        let t_recv = tokio::time::Instant::now();
+        let granted = self.admit_a2(&a2, &nonce, &host_id, ip);
+        let (g, host, close_rx, hand_rx) = match granted {
+            Ok(x) => x,
+            Err(()) => { self.metrics.a2_refused.fetch_add(1, Ordering::Relaxed); tokio::time::sleep_until(t_recv + self.cfg.refusal_delay).await; close_normal(&mut ws).await; return; }
+        };
+        self.metrics.a2_admitted.fetch_add(1, Ordering::Relaxed);
+        let mut close_rx = close_rx; let mut hand_rx = hand_rx;
+        let mut first: Option<Vec<u8>> = None;
+        let half_open = tokio::time::sleep(self.cfg.half_open);
+        tokio::pin!(half_open);
+        let host_ws = loop {
+            tokio::select! {
+                h = &mut hand_rx => match h { Ok(h) => break Some(h), Err(_) => break None },
+                _ = &mut half_open => break None,
+                _ = close_rx.changed() => break None,
+                m = ws.next() => match m {
+                    Some(Ok(Message::Binary(b))) if first.is_none() && self.cfg.first_msg_lens.contains(&b.len()) => first = Some(b.to_vec()),
+                    Some(Ok(Message::Ping(_))) => { let _ = ws.flush().await; }
+                    Some(Ok(Message::Pong(_))) => {}
+                    _ => break None,
+                },
+            }
+        };
+        let Some(mut host_ws) = host_ws else { self.drop_slot(&host, &g); close_normal(&mut ws).await; return; };
+        self.metrics.pipes_open.fetch_add(1, Ordering::Relaxed);
+        if let Some(f) = first { if host_ws.send(Message::binary(f)).await.is_err() { self.metrics.pipes_open.fetch_sub(1, Ordering::Relaxed); self.drop_slot(&host, &g); return; } }
+        self.pipe(&mut ws, &mut host_ws, &mut close_rx).await;
+        self.metrics.pipes_open.fetch_sub(1, Ordering::Relaxed);
+        self.drop_slot(&host, &g);
+        close_normal(&mut ws).await; close_normal(&mut host_ws).await;
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn admit_a2(&self, a2b: &[u8], nonce: &[u8; 32], host_id: &HostId, ip: IpAddr)
+        -> Result<(GrantedConn, Arc<Mutex<HostInner>>, watch::Receiver<bool>, oneshot::Receiver<Ws>), ()> {
+        let now = self.now_ms();
+        let akh = p::verify_a2(a2b, p::VER, nonce, &self.cfg.aud, host_id, now, self.cfg.max_token_ttl_s).map_err(|_| ())?;
+        let m = p::parse_a2(a2b).map_err(|_| ())?;
+        let host = self.hosts.lock().unwrap().get(host_id).cloned().ok_or(())?;
+        let mut g = host.lock().unwrap();
+        let req = AdmitReq { now_ms: now, mono_ms: self.mono_ms(), token_app_key_hash: m.token.app_key_hash, app_key_hash: akh,
+            token_exp_ms: m.token.exp_ms, pairing_ref: m.token.body_hash(), ip: ip_prefix(ip) };
+        let inner = &mut *g;
+        let granted = inner.entry.admit(&inner.control, &mut rand, &req).map_err(|e: Refuse| { let _ = e; })?;
+        let (close_tx, close_rx) = watch::channel(false);
+        let (hand_tx, hand_rx) = oneshot::channel();
+        inner.slots.insert(granted.conn_id, SlotCtl { close: close_tx, handoff: Some(hand_tx) });
+        self.conns.lock().unwrap().insert(granted.conn_id, *host_id);
+        let _ = inner.ctl_tx.send(granted.c4.clone());
+        drop(g);
+        Ok((GrantedConn { conn_id: granted.conn_id }, host, close_rx, hand_rx))
+    }
+
+    fn drop_slot(&self, host: &Arc<Mutex<HostInner>>, g: &GrantedConn) {
+        let mut h = host.lock().unwrap();
+        h.entry.closed(&g.conn_id);
+        h.slots.remove(&g.conn_id);
+        self.conns.lock().unwrap().remove(&g.conn_id);
+    }
+
+    // ---- host data door ------------------------------------------------------------------------------
+    async fn host_door(self: Arc<Self>, mut ws: Ws, conn_id: ConnId, host: Arc<Mutex<HostInner>>) {
+        let t0 = tokio::time::Instant::now();
+        let frame = match tokio::time::timeout(self.cfg.claim_wait, ws.next()).await { Ok(Some(Ok(Message::Binary(b)))) => b, _ => { self.metrics.claims_failed.fetch_add(1, Ordering::Relaxed); close_normal(&mut ws).await; return; } };
+        let t_recv = tokio::time::Instant::now().max(t0);
+        let (pub_h, cap) = { let g = host.lock().unwrap(); (g.control.pub_h(), g.entry.expected_cap(&conn_id)) };
+        let ok = match (pub_h, cap) { (Some(k), Some(cap)) => p::verify_claim(&frame, &k, &self.cfg.aud, &conn_id, &cap).is_ok(), _ => false };
+        let handoff = if ok {
+            let mut g = host.lock().unwrap();
+            let inner = &mut *g;
+            if inner.entry.pipe_established(&conn_id, self.mono_ms()) { inner.slots.get_mut(&conn_id).and_then(|s| s.handoff.take()) } else { None }
+        } else { None };
+        match handoff {
+            Some(tx) => { self.metrics.pipes_established.fetch_add(1, Ordering::Relaxed); if let Err(mut ws) = tx.send(ws) { close_normal(&mut ws).await; } }
+            None => { self.metrics.claims_failed.fetch_add(1, Ordering::Relaxed); tokio::time::sleep_until(t_recv + self.cfg.refusal_delay).await; close_normal(&mut ws).await; }
+        }
+    }
+
+    // ---- pipe ----------------------------------------------------------------------------------------
+    async fn pipe(&self, a: &mut Ws, h: &mut Ws, close_rx: &mut watch::Receiver<bool>) {
+        let last = Arc::new(AtomicU64::new(self.mono_ms()));
+        let life = tokio::time::sleep(self.cfg.max_pipe_life);
+        tokio::pin!(life);
+        let idle = self.cfg.idle;
+        loop {
+            let deadline = tokio::time::Instant::now() + idle.saturating_sub(Duration::from_millis(self.mono_ms().saturating_sub(last.load(Ordering::Relaxed))));
+            tokio::select! {
+                _ = close_rx.changed() => return,
+                _ = &mut life => return,
+                _ = tokio::time::sleep_until(deadline) => { if self.mono_ms().saturating_sub(last.load(Ordering::Relaxed)) >= idle.as_millis() as u64 { return; } }
+                m = a.next() => if !Self::forward(m, a, h, &last, self).await { return },
+                m = h.next() => if !Self::forward(m, h, a, &last, self).await { return },
+            }
+        }
+    }
+
+    async fn forward(m: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>, from: &mut Ws, to: &mut Ws, last: &AtomicU64, me: &Relay) -> bool {
+        match m {
+            Some(Ok(Message::Binary(b))) => { last.store(me.mono_ms(), Ordering::Relaxed); tokio::time::timeout(me.cfg.idle, to.send(Message::Binary(b))).await.map_or(false, |r| r.is_ok()) }
+            Some(Ok(Message::Ping(_))) => { let _ = from.flush().await; true }
+            Some(Ok(Message::Pong(_))) => true,
+            _ => false,
+        }
+    }
+}

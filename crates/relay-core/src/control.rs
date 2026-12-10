@@ -77,6 +77,7 @@ pub struct ControlSession {
     policy: Policy,
     phase: Phase,
     host_id: Option<[u8; 32]>,
+    pub_h: Option<[u8; 65]>,
     expected: u16,
     snapshot: HashMap<[u8; 32], u64>,
     /// the installed revocation table (valid once `phase == Open`)
@@ -87,11 +88,13 @@ impl ControlSession {
     /// Create the session and the C1 frame to send. `nonce` must be fresh CSPRNG output for this socket only.
     pub fn new(aud: [u8; 32], nonce: [u8; 32], relay_ms: u64, pow_bits: u8, policy: Policy) -> (Self, Vec<u8>) {
         let c1 = p::c1(&nonce, relay_ms, pow_bits);
-        (ControlSession { aud, nonce, relay_ms, socket_pow_bits: pow_bits, policy, phase: Phase::AwaitC2, host_id: None,
+        (ControlSession { aud, nonce, relay_ms, socket_pow_bits: pow_bits, policy, phase: Phase::AwaitC2, host_id: None, pub_h: None,
             expected: 0, snapshot: HashMap::new(), table: HashMap::new() }, c1)
     }
     pub fn phase(&self) -> Phase { self.phase }
     pub fn host_id(&self) -> Option<[u8; 32]> { self.host_id }
+    /// the registered host key (valid once registered); the host data door verifies `sigC` with it
+    pub fn pub_h(&self) -> Option<[u8; 65]> { self.pub_h }
     /// is `app_key_hash` revoked right now (`now < until`)?
     pub fn is_revoked(&self, k: &[u8; 32], now_ms: u64) -> bool { self.table.get(k).map_or(false, |u| *u > now_ms) }
     pub fn revocation_count(&self) -> usize { self.table.len() }
@@ -118,6 +121,7 @@ impl ControlSession {
                 match (ctx.admit)(&hid) {
                     Admit::Ok => {
                         self.host_id = Some(hid);
+                        self.pub_h = Some(pub_h);
                         self.phase = Phase::AwaitC8;
                         Step { send: vec![p::c3(ctx.now_ms, self.policy.max_token_ttl_s, self.policy.max_pipes)],
                             close: None, events: vec![Event::Registered { host_id: hid }] }
