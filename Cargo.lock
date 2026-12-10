@@ -525,6 +525,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "relay-core"
+version = "0.1.0"
+dependencies = [
+ "p256",
+ "relay-proto",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "relay-proto"
 version = "0.1.0"
 dependencies = [
