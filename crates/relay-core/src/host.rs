@@ -124,6 +124,12 @@ impl HostEntry {
         let ids: Vec<_> = self.slots.iter()
             .filter(|(_, s)| (!s.established && mono_ms.saturating_sub(s.created) >= HALF_OPEN_MS) || mono_ms >= s.token_end)
             .map(|(c, _)| *c).collect();
+        let mut ids = ids;
+        // an established pairing pipe must not outlive its lease: close it (one failed attempt) before the token frees up
+        for l in self.pairing.overdue_active(mono_ms) {
+            let held: Vec<_> = self.slots.iter().filter(|(_, s)| s.lease == Some(l)).map(|(c, _)| *c).collect();
+            for c in held { if !ids.contains(&c) { ids.push(c); } }
+        }
         for c in &ids { self.closed(c); }
         self.pairing.tick(mono_ms);
         ids
