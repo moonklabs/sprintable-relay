@@ -45,7 +45,6 @@ fn main() {
     assert_eq!(verify_c2(&m_c2, &aud, &n_c1, relay_ms, VER, POW_BITS, POW_BITS), Ok(ph));
     let conn_id = id16("conn"); let cap = nonce("cap");
     let m_c4 = c4(&conn_id, &cap, &akh);
-    let m_c4_pairing = c4(&id16("conn-pairing"), &nonce("cap-pairing"), &[0u8; 32]);
     let until = NOW + 8 * 24 * 3600 * 1000;
     assert!(c6_until_ok(NOW, MAX_TTL_S, until));
 
@@ -54,6 +53,10 @@ fn main() {
     let tok_general = make_token(&host, &akh, nbf, exp_general, &aud);
     let exp_pairing = nbf + 5 * 60 * 1000;
     let tok_pairing = make_token(&host, &[0u8; 32], nbf, exp_pairing, &aud);
+    // v1.11 (㊸): on a pairing connection the C4 32-byte field is pairing_ref = SHA-256(normalised token body), never 0
+    let pairing_ref = tok_pairing.body_hash();
+    assert_ne!(pairing_ref, [0u8; 32]);
+    let m_c4_pairing = c4(&id16("conn-pairing"), &nonce("cap-pairing"), &pairing_ref);
     let n_a1 = nonce("a1"); let m_a1 = a1(&n_a1, NOW);
     let mk_a2 = |tok: &Token, app_sk: &SigningKey, au: &[u8; 32], nn: &[u8; 32], hidv: &[u8; 32]| {
         let tb = tok.encode();
@@ -209,6 +212,8 @@ fn main() {
     // ---------- scenarios (stateful: replay with the named positives)
     let scenarios = json!([
         { "id": "pairing-token-second-use-after-commit", "steps": ["A2 a2_pairing -> accept(reserve)", "host C10 -> committed", "A2 a2_pairing again -> refused_auth"] },
+        { "id": "host-C4-stale-pairing-ref-after-rotation", "steps": ["host opens offer O1 (ptoken T1, pairing_ref R1), then rotates to offer O2 (ptoken T2, pairing_ref R2)", "relay delivers C4 whose 32-byte field = R1 (old QR photo, T1 still inside its 5 minutes)", "host answers C5 REJECT: attempts counted 0, notice 0, new QR 0, offer O2 stays"] },
+        { "id": "host-C4-current-pairing-ref", "steps": ["relay delivers C4 whose 32-byte field = R2 (current offer)", "host enters pairing wait and opens the data socket for one P1"] },
         { "id": "pairing-token-two-concurrent-A2", "steps": ["A2 a2_pairing on socket 1 and socket 2 at the same time -> exactly one reserves, the other refused_auth"] },
         { "id": "revoked-app-key-A2", "steps": ["host C6(app_key_hash=akh, until=now+1d)", "A2 a2_general -> refused_auth"] },
         { "id": "cap-already-used", "steps": ["host door claim -> pipe set up", "second host door with same conn_id and cap -> cap_invalid / 404 before upgrade"] },
@@ -237,7 +242,7 @@ fn main() {
             "c2": { "hex": h(&m_c2), "sign_input_hex": h(&reg_sign_input(&aud, &n_c1, &ph, relay_ms)), "pow_nonce": pow_nonce,
                     "pow_hash_hex": h(&reg_pow_hash(&n_c1, &ph, pow_nonce)) },
             "c3": { "hex": h(&c3(NOW, MAX_TTL_S, 8)), "max_token_ttl_s": MAX_TTL_S, "max_pipes": 8 },
-            "c4_general": { "hex": h(&m_c4) }, "c4_pairing": { "hex": h(&m_c4_pairing) },
+            "c4_general": { "hex": h(&m_c4) }, "c4_pairing": { "hex": h(&m_c4_pairing), "pairing_ref": h(&pairing_ref) },
             "c5": { "hex": h(&c5(&conn_id)) }, "c6": { "hex": h(&c6(&akh, until)), "until_ms": until },
             "c7": { "hex": h(&c7(2, 0)) }, "c8": { "hex": h(&c8(1)) }, "c9": { "hex": h(&c9()) }, "c10": { "hex": h(&c10(&conn_id)) },
             "a1": { "hex": h(&m_a1), "nonce": h(&n_a1) },

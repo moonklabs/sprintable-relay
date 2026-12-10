@@ -819,7 +819,8 @@
       "hex": "0442922f2d6e3b0671b86dd0cdb44d4566391663b7c15cbd406cbd0c278759762491bb09853b231ae018d87f70cbefbb3aaa2522a90749592e47f35e3b2fb971c43600b2d0a53c203d7ae1dfcf23c47f51"
     },
     "c4_pairing": {
-      "hex": "0414e8570eb8d98b4cb0f8fdc7b551c172c568596b66d875d42a1d6cbd895207c51b8833187de3ce1e2465d12099e8726a0000000000000000000000000000000000000000000000000000000000000000"
+      "hex": "0414e8570eb8d98b4cb0f8fdc7b551c172c568596b66d875d42a1d6cbd895207c51b8833187de3ce1e2465d12099e8726a574c0670c8bc14679ec918407b97eb62c05ccdf36238f89392ef45cda0a122ce",
+      "pairing_ref": "574c0670c8bc14679ec918407b97eb62c05ccdf36238f89392ef45cda0a122ce"
     },
     "c5": {
       "hex": "0542922f2d6e3b0671b86dd0cdb44d4566"
@@ -877,6 +878,21 @@
         "A2 a2_pairing -> accept(reserve)",
         "host C10 -> committed",
         "A2 a2_pairing again -> refused_auth"
+      ]
+    },
+    {
+      "id": "host-C4-stale-pairing-ref-after-rotation",
+      "steps": [
+        "host opens offer O1 (ptoken T1, pairing_ref R1), then rotates to offer O2 (ptoken T2, pairing_ref R2)",
+        "relay delivers C4 whose 32-byte field = R1 (old QR photo, T1 still inside its 5 minutes)",
+        "host answers C5 REJECT: attempts counted 0, notice 0, new QR 0, offer O2 stays"
+      ]
+    },
+    {
+      "id": "host-C4-current-pairing-ref",
+      "steps": [
+        "relay delivers C4 whose 32-byte field = R2 (current offer)",
+        "host enters pairing wait and opens the data socket for one P1"
       ]
     },
     {

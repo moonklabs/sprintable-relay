@@ -114,6 +114,10 @@ def run(path):
     v_prevoke(H(P["prevoke"]["hex"]), aud, fx["rpow_bits"])
     for k in ("token_general", "token_pairing"):
         assert sha(H(P[k]["hex"])) == H(P[k]["sha256"])
+    # v1.11: C4 on a pairing connection carries pairing_ref = SHA-256(token without sigT), not zeros
+    tp = H(P["token_pairing"]["hex"]); c4p = H(P["c4_pairing"]["hex"])
+    assert c4p[49:81] == sha(tp[:114]) == H(P["token_pairing"]["body_hash"]) == H(P["c4_pairing"]["pairing_ref"]) != bytes(32)
+    assert H(P["c4_general"]["hex"])[49:81] != bytes(32)
     count = 0
     for n in v["negative"]:
         c = n["context"]; b = H(n["hex"]); kind = n["kind"]
