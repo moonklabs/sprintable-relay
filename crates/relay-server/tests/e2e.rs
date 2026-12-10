@@ -339,3 +339,41 @@ async fn an_admitted_app_stops_counting_as_pre_auth() {
     assert!(connect(addr, &format!("/r/v1/a/{}", hex::encode([3u8; 32]))).await.err().unwrap().contains("404"));
     drop(pending);
 }
+
+#[tokio::test]
+async fn upgrades_per_minute_per_address_are_limited_with_404() {
+    let (r, addr) = start(|c| c.upgrades_per_min = 3).await;
+    let host_id = hex::encode([3u8; 32]);
+    for _ in 0..3 { let _ = connect(addr, &format!("/r/v1/a/{host_id}")).await.unwrap(); }
+    assert!(connect(addr, &format!("/r/v1/a/{host_id}")).await.err().unwrap().contains("404"));
+    assert_eq!(r.metrics.upgrades_refused.load(std::sync::atomic::Ordering::Relaxed), 1);
+    // plain HTTP paths are not upgrades and are not counted
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+    let mut out = Vec::new(); let _ = tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut out)).await;
+    assert!(String::from_utf8_lossy(&out).starts_with("HTTP/1.1 200"));
+}
+
+#[tokio::test]
+async fn a_pipe_that_exceeds_its_byte_bucket_is_closed() {
+    let (r, addr) = start(|c| { c.pipe_rate_bytes_per_s = 1_000; c.pipe_burst_bytes = 10_000; }).await;
+    let mut host = register(addr, "h1").await;
+    let mut app = app_connect(addr, &host, "a1").await;
+    let c4 = next_bin(&mut host.ws).await.unwrap();
+    let mut data = host_claim(addr, &host, &c4).await;
+    data.send(Message::binary(vec![0u8; 9_000])).await.unwrap();
+    assert_eq!(next_bin(&mut app.ws).await.unwrap().len(), 9_000, "within the burst");
+    data.send(Message::binary(vec![0u8; 9_000])).await.unwrap();
+    assert!(closes_within(&mut app.ws, Duration::from_secs(2)).await.is_some(), "second 9 kB cannot be covered");
+    assert!(closes_within(&mut data, Duration::from_secs(2)).await.is_some());
+    assert_eq!(r.metrics.pipes_throttled.load(std::sync::atomic::Ordering::Relaxed), 1);
+    // the other direction has its own bucket
+    let mut host2 = register(addr, "h2").await;
+    let mut app2 = app_connect(addr, &host2, "a2").await;
+    let c4 = next_bin(&mut host2.ws).await.unwrap();
+    let mut data2 = host_claim(addr, &host2, &c4).await;
+    data2.send(Message::binary(vec![0u8; 9_000])).await.unwrap();
+    let _ = next_bin(&mut app2.ws).await.unwrap();
+    app2.ws.send(Message::binary(vec![0u8; 9_000])).await.unwrap();
+    assert_eq!(next_bin(&mut data2).await.unwrap().len(), 9_000, "downstream traffic did not use up the upstream bucket");
+}
