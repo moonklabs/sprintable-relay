@@ -98,7 +98,7 @@ fn open_session(entries: &[([u8; 32], u64)]) -> ControlSession {
 #[test]
 fn sync_installs_table_atomically_and_merges_to_larger_until() {
     let (a, b) = ([1u8; 32], [2u8; 32]);
-    let s = open_session(&[(a, NOW + 5_000), (a, NOW + 9_000), (b, NOW - 1)]);
+    let s = open_session(&[(a, NOW + 9_000), (a, NOW + 5_000), (b, NOW - 1)]); // larger first: a later smaller value must not shorten it
     assert_eq!(s.phase(), Phase::Open);
     assert!(s.is_revoked(&a, NOW + 8_999)); assert!(!s.is_revoked(&a, NOW + 9_000)); // valid only while now < until
     assert!(!s.is_revoked(&b, NOW)); assert_eq!(s.revocation_count(), 1); // expired entry ignored but counted
@@ -134,8 +134,9 @@ fn live_c6_after_open_emits_revoke_and_c2_style_garbage_closes() {
     let mut s = open_session(&[]);
     let mut ok = |_: &[u8; 32]| Admit::Ok;
     let k = [9u8; 32];
+    s.on_binary(&p::c6(&k, NOW + 9000), &mut ctx(4, &mut ok));
     let st = s.on_binary(&p::c6(&k, NOW + 1000), &mut ctx(4, &mut ok));
-    assert_eq!(st.events, vec![Event::Revoke { app_key_hash: k }]); assert!(s.is_revoked(&k, NOW));
+    assert_eq!(st.events, vec![Event::Revoke { app_key_hash: k }]); assert!(s.is_revoked(&k, NOW + 8999), "live C6 never shortens");
     let c = [7u8; 16];
     assert_eq!(s.on_binary(&p::c5(&c), &mut ctx(4, &mut ok)).events, vec![Event::Reject { conn_id: c }]);
     assert_eq!(s.on_binary(&p::c10(&c), &mut ctx(4, &mut ok)).events, vec![Event::Paired { conn_id: c }]);
