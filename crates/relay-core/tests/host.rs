@@ -219,3 +219,19 @@ fn a_pairing_claim_whose_lease_ran_out_is_refused_and_the_token_returns_to_free(
     assert_eq!(h.slot_count(), 0);
     assert_eq!(h.pairing_state(&k(6)), Some(State::Free));
 }
+
+#[test]
+fn an_established_pairing_pipe_is_closed_when_its_lease_ends_before_the_token_frees_up() {
+    let mut h = HostEntry::new(8);
+    let mut r = preq(7, 0, "10.0.0.1"); r.token_exp_ms = r.now_ms + 3_600_000; // the token outlives the 5-minute offer
+    let g = h.admit(&open(), &mut rnd, &r).unwrap();
+    assert!(h.pipe_established(&g.conn_id, 1_000));
+    assert_eq!(h.pairing_state(&k(7)), Some(State::Active));
+    assert!(h.tick(299_999).is_empty(), "still inside the lease");
+    let closed = h.tick(300_000);
+    assert_eq!(closed, vec![g.conn_id], "the pipe holding the lease is closed by the same tick that frees the token");
+    assert_eq!(h.slot_count(), 0);
+    assert_eq!(h.pairing_state(&k(7)), Some(State::Free));
+    // one failed attempt was counted, and the token is usable again only now that the old pipe is gone
+    assert!(h.admit(&open(), &mut rnd, &preq(7, 304_000, "10.0.1.1")).is_ok());
+}

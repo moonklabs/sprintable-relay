@@ -77,6 +77,7 @@ type ConnId = [u8; 16];
 pub struct Metrics {
     pub control_open: AtomicU64, pub pipes_established: AtomicU64, pub a2_refused: AtomicU64, pub a2_admitted: AtomicU64,
     pub claims_failed: AtomicU64, pub pipes_open: AtomicU64, pub preauth_refused: AtomicU64, pub upgrades_refused: AtomicU64, pub pipes_throttled: AtomicU64,
+    pub housekeeping_passes: AtomicU64,
 }
 
 pub struct Relay {
@@ -88,6 +89,7 @@ pub struct Relay {
     start: Instant,
     wall0_ms: u64,
     pub metrics: Metrics,
+    housekeeping: std::sync::atomic::AtomicBool,
 }
 
 /// Holds one pre-auth budget place; returns it when released or dropped (whichever first).
@@ -103,8 +105,12 @@ fn ws_config() -> WebSocketConfig {
     WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE))
 }
 
+/// How long a final close frame may take before the socket is simply dropped (a peer that stopped reading must not
+/// hold the task, and with it the slot, forever).
+const CLOSE_WAIT: Duration = Duration::from_secs(2);
+
 async fn close_normal(ws: &mut Ws) {
-    let _ = ws.send(Message::Close(Some(CloseFrame { code: CloseCode::Normal, reason: "".into() }))).await;
+    let _ = tokio::time::timeout(CLOSE_WAIT, ws.send(Message::Close(Some(CloseFrame { code: CloseCode::Normal, reason: "".into() })))).await;
 }
 
 fn hex32(s: &str) -> Option<[u8; 32]> { let v = hex::decode(s).ok()?; v.try_into().ok() }
@@ -112,9 +118,16 @@ fn hex16(s: &str) -> Option<[u8; 16]> { let v = hex::decode(s).ok()?; v.try_into
 
 impl Relay {
     pub fn new(cfg: Config, wall_now_ms: u64) -> Arc<Relay> {
-        let r = Arc::new(Relay { preauth: Mutex::new(Preauth::new(cfg.preauth)), upgrades: Mutex::new(WindowLimiter::new(cfg.upgrades_per_min, 60_000, Caps::with_share(cfg.upgrade_table_keys, 5))), cfg, hosts: Mutex::new(HashMap::new()), conns: Mutex::new(HashMap::new()), start: Instant::now(), wall0_ms: wall_now_ms, metrics: Metrics::default() });
-        if tokio::runtime::Handle::try_current().is_ok() { Relay::spawn_housekeeping(&r); }
+        let r = Arc::new(Relay { preauth: Mutex::new(Preauth::new(cfg.preauth)), upgrades: Mutex::new(WindowLimiter::new(cfg.upgrades_per_min, 60_000, Caps::with_share(cfg.upgrade_table_keys, 5))), cfg, hosts: Mutex::new(HashMap::new()), conns: Mutex::new(HashMap::new()), start: Instant::now(), wall0_ms: wall_now_ms, metrics: Metrics::default(), housekeeping: std::sync::atomic::AtomicBool::new(false) });
+        r.ensure_housekeeping();
         r
+    }
+
+    /// Starts the background timers once, from the first place that runs inside a Tokio runtime (`new` when it is
+    /// called there, otherwise the first connection handled), so a relay built outside a runtime still gets them.
+    pub fn ensure_housekeeping(self: &Arc<Self>) {
+        if self.housekeeping.load(Ordering::Relaxed) || tokio::runtime::Handle::try_current().is_err() { return; }
+        if !self.housekeeping.swap(true, Ordering::AcqRel) { Relay::spawn_housekeeping(self); }
     }
 
     /// Timers that must not run inside a request: draining the upgrade table in small slices, and per-host expiry
@@ -126,6 +139,7 @@ impl Relay {
             loop {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 let Some(me) = weak.upgrade() else { return };
+                me.metrics.housekeeping_passes.fetch_add(1, Ordering::Relaxed);
                 me.upgrades.lock().unwrap().maintain(me.mono_ms(), 20_000);
                 if last_hosts.elapsed() >= me.cfg.tick {
                     last_hosts = Instant::now();
@@ -146,6 +160,7 @@ impl Relay {
 
     /// Serve one accepted TCP (or TLS) stream.
     pub async fn handle(self: Arc<Self>, mut io: Box<dyn Io>, ip: IpAddr) {
+        self.ensure_housekeeping();
         let head = match http::read_head(&mut io, self.cfg.head_wait).await { Ok(h) => h, Err(_) => { let _ = io.write_all(http::NOT_FOUND).await; return; } };
         self.route(io, head, ip).await;
     }
@@ -403,12 +418,74 @@ impl Relay {
         }
     }
 
+    /// Flushes the queued pong; like a data send it gives up on the close signal or after `limit`.
+    async fn flush_or_closed(ws: &mut Ws, rx: &mut watch::Receiver<bool>, limit: Duration) -> bool {
+        tokio::select! {
+            r = tokio::time::timeout(limit, ws.flush()) => r.map_or(false, |r| r.is_ok()),
+            _ = Self::wait_closed(rx) => false,
+        }
+    }
+
     async fn forward(m: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>, from: &mut Ws, to: &mut Ws, last: &AtomicU64, me: &Relay, bucket: &mut TokenBucket, close_rx: &mut watch::Receiver<bool>) -> bool {
         match m {
             Some(Ok(Message::Binary(b))) => { if !bucket.take(me.mono_ms(), b.len() as u64) { me.metrics.pipes_throttled.fetch_add(1, Ordering::Relaxed); return false; } last.store(me.mono_ms(), Ordering::Relaxed); Self::send_or_closed(to, Message::Binary(b), close_rx, me.cfg.idle).await }
-            Some(Ok(Message::Ping(_))) => { let _ = from.flush().await; true }
+            Some(Ok(Message::Ping(_))) => Self::flush_or_closed(from, close_rx, me.cfg.idle).await,
             Some(Ok(Message::Pong(_))) => true,
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::duplex;
+
+    async fn ws_pair(cap: usize) -> (Ws, tokio::io::DuplexStream) {
+        let (a, b) = duplex(cap);
+        (WebSocketStream::from_raw_socket(Box::new(a) as Box<dyn Io>, Role::Server, None).await, b)
+    }
+
+    #[tokio::test]
+    async fn a_blocked_flush_ends_on_the_close_signal_and_on_its_deadline() {
+        let (mut ws, _peer_never_reads) = ws_pair(64).await;
+        ws.feed(Message::binary(vec![0u8; 10_000])).await.ok(); // queued, cannot drain into a 64-byte pipe nobody reads
+        let (tx, mut rx) = watch::channel(false);
+        let t = std::time::Instant::now();
+        let h = tokio::spawn(async move { let ok = Relay::flush_or_closed(&mut ws, &mut rx, Duration::from_secs(60)).await; (ok, ws) });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        tx.send(true).unwrap();
+        let (ok, mut ws) = tokio::time::timeout(Duration::from_secs(5), h).await.expect("the close signal ended the flush").unwrap();
+        assert!(!ok && t.elapsed() < Duration::from_secs(3));
+        let (_tx2, mut rx2) = watch::channel(false);
+        let t = std::time::Instant::now();
+        assert!(!Relay::flush_or_closed(&mut ws, &mut rx2, Duration::from_millis(200)).await);
+        assert!(t.elapsed() < Duration::from_secs(3), "the deadline ended it");
+    }
+
+    #[tokio::test]
+    async fn the_final_close_frame_cannot_hold_a_task_forever() {
+        let (mut ws, _peer_never_reads) = ws_pair(64).await;
+        ws.feed(Message::binary(vec![0u8; 10_000])).await.ok();
+        let t = std::time::Instant::now();
+        tokio::time::timeout(CLOSE_WAIT + Duration::from_secs(3), close_normal(&mut ws)).await.expect("close_normal is bounded");
+        assert!(t.elapsed() < CLOSE_WAIT + Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_relay_built_outside_a_runtime_starts_its_timers_with_the_first_connection() {
+        let relay = Relay::new(Config::new([0u8; 32]), 0);
+        assert_eq!(relay.metrics.housekeeping_passes.load(Ordering::Relaxed), 0);
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async {
+            let (client, server) = duplex(1024);
+            drop(client);
+            relay.clone().handle(Box::new(server), "127.0.0.1".parse().unwrap()).await;
+            let t = std::time::Instant::now();
+            while relay.metrics.housekeeping_passes.load(Ordering::Relaxed) == 0 {
+                assert!(t.elapsed() < Duration::from_secs(5), "timers never started");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
     }
 }

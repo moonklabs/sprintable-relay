@@ -121,6 +121,12 @@ impl PairingTable {
         match self.live(l) { Some(e) if e.state == State::Active => { e.state = State::Committed; true } _ => false }
     }
 
+    /// Leases whose `Active` window has ended but which `tick` has not yet released. The caller closes the pipe that
+    /// holds each one *before* calling `tick`, so a token never becomes usable again while its old pipe is still open.
+    pub fn overdue_active(&self, now: u64) -> Vec<Lease> {
+        self.map.iter().filter(|(_, e)| e.state == State::Active && now >= e.until).map(|(r, e)| Lease { token_ref: *r, serial: e.serial }).collect()
+    }
+
     /// Timers: Reserved past 15 s → FREE (not counted); Active past its deadline → FREE (one failed attempt);
     /// entries whose token ended are dropped unless a lease is still running.
     pub fn tick(&mut self, now: u64) {
