@@ -1,0 +1,8 @@
+# relay-v1.json is a deterministic test-vector file. Its keys are derived from public seed strings
+# ("relay-v1 test-vector key / <tag>"), so they protect nothing; its hex fields look like API keys.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "test vectors (public, deterministic, no secrets)"
+paths = ['''^relay-v1\.json$''']

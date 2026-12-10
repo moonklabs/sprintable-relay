@@ -54,7 +54,7 @@ pub struct RevClock<D: Durable> {
 }
 
 impl<D: Durable> RevClock<D> {
-    /// Process start. Loads *every* durable record into memory regardless of expiry (R9-M2 budget is the caller's).
+    /// Process start. Loads *every* durable record into memory regardless of expiry (the memory budget is the caller's).
     pub fn start(disk: D, t: i64, wall: i64, synced: bool) -> Self {
         let mem: HashMap<u64, i64> = disk.records().into_iter().collect();
         let anchor = (disk.hwm().unwrap_or(wall), t);

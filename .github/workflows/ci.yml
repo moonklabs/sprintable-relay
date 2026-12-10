@@ -1,0 +1,43 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: unit and integration tests
+        run: cargo test --workspace --locked
+      - name: test vectors are reproducible (committed file == regenerated file)
+        run: |
+          cargo run -q --locked -p relay-vectors > "$RUNNER_TEMP/relay-v1.json"
+          cmp "$RUNNER_TEMP/relay-v1.json" relay-v1.json
+      - name: independent verifier agrees with every vector
+        run: |
+          python3 -m pip install --quiet cryptography
+          python3 -I tools/verify_vectors.py relay-v1.json
+      - name: Rust clock rules == Python reference model on random clock histories
+        run: ./ci/clock_equiv.sh 0 60 12
+      - name: reference model still kills its mutants
+        run: python3 -I model/clock_model.py 1000 v110,m_nosync,m_rebase,m_revoke_back 12
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: gitleaks
+        run: |
+          curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/gitleaks_8.21.2_linux_x64.tar.gz | tar -xz gitleaks
+          ./gitleaks git --redact -v .

@@ -1,6 +1,7 @@
 //! Replays traces exported by `model/clock_model.py export` and requires the Rust state machine to
 //! give the same answers at every step (state, push, reject_new, hwm, revoke result, deliver result).
 //! TRACE_DIR must point at a directory of `*.json` traces (see ci/clock_equiv.sh); no traces = failure.
+//! Ignored in a plain `cargo test`; ci/clock_equiv.sh runs it with `--ignored`.
 
 use relay_clock::*;
 use serde_json::Value;
@@ -59,6 +60,7 @@ fn replay(path: &std::path::Path) -> (usize, i64) {
 }
 
 #[test]
+#[ignore = "needs TRACE_DIR: run ci/clock_equiv.sh"]
 fn rust_matches_python_model_on_every_trace() {
     let dir = std::env::var("TRACE_DIR").expect("TRACE_DIR not set: run ci/clock_equiv.sh");
     let mut n = 0; let mut ops = 0;

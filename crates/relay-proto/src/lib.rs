@@ -188,7 +188,7 @@ pub fn a1(nonce: &[u8; 32], relay_ms: u64) -> Vec<u8> {
     let mut v = vec![0x01, VER]; v.extend_from_slice(nonce); v.extend_from_slice(&relay_ms.to_be_bytes()); v
 }
 
-/// C6 (§1.2 R8-M1): `until_ms <= now_ms + max_token_ttl_s*1000 + 86_400_000`, checked arithmetic, ms vs s.
+/// C6 (§1.2): `until_ms <= now_ms + max_token_ttl_s*1000 + 86_400_000`, checked arithmetic, ms vs s.
 pub fn c6_until_ok(now_ms: u64, max_token_ttl_s: u32, until_ms: u64) -> bool {
     let Some(span) = (max_token_ttl_s as u64).checked_mul(1000) else { return false };
     let Some(span) = span.checked_add(86_400_000) else { return false };

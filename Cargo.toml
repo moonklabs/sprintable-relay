@@ -5,6 +5,7 @@ members = ["crates/relay-proto", "crates/relay-vectors", "crates/relay-clock"]
 [workspace.package]
 edition = "2024"
 version = "0.1.0"
+license = "AGPL-3.0-only"
 
 [workspace.dependencies]
 p256 = { version = "0.13", features = ["ecdsa", "arithmetic"] }

@@ -1,4 +1,4 @@
-"""5184 §5 clock model v2 (spec v1.10 rules). Random clock histories vs relay revocation-store rules.
+"""Revocation clock model (protocol spec §5).  Random clock histories vs relay revocation-store rules.
 REVIVED = a revoked, still-valid grant delivered (hard failure, must be 0).
 Variants: v110 (rules under test) and mutants m_nosync / m_rebase / m_nohwm / m_hwmwall / m_prune_settle / m_revoke_back
 (each must produce REVIVED > 0, otherwise the model is not testing that rule).

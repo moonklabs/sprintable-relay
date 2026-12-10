@@ -11,4 +11,4 @@ Status: protocol library and test vectors first; the server follows.
 - `tools/verify_vectors.py` — a second, independent implementation that re-checks every vector.
 - `model/clock_model.py` — executable reference model of the revocation-clock rules (CI reference test).
 
-License: to be decided before the first public release.
+License: AGPL-3.0-only (see `LICENSE`).
