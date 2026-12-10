@@ -4,7 +4,7 @@ use relay_core::control::{Admit, CloseKind, ControlSession, Ctx, Event, Policy};
 use relay_core::host::{AdmitReq, HostEntry, Refuse};
 use relay_core::preauth::{Kind as PreKind, Limits as PreLimits, Preauth, Ticket};
 use relay_core::ptoken::ip_prefix;
-use relay_core::rate::{TokenBucket, WindowLimiter};
+use relay_core::rate::{ip_keys, Caps, TokenBucket, WindowLimiter};
 use relay_proto as p;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -43,6 +43,8 @@ pub struct Config {
     pub max_pipe_life: Duration,
     pub preauth: PreLimits,
     pub upgrades_per_min: usize,
+    /// distinct addresses the per-minute upgrade table may hold (one /32-/16 block may use 5 % of it, one /24-/48 at most 256)
+    pub upgrade_table_keys: usize,
     pub pipe_rate_bytes_per_s: u64,
     pub pipe_burst_bytes: u64,
 }
@@ -51,7 +53,7 @@ impl Config {
         Config { aud, max_token_ttl_s: 2_592_000, max_pipes: 8, pow_bits: 0, max_hosts: 100_000, first_msg_lens: vec![125, 51],
             head_wait: Duration::from_secs(5), c2_wait: Duration::from_secs(5), c8_wait: Duration::from_secs(5), a2_wait: Duration::from_secs(3),
             claim_wait: Duration::from_secs(5), refusal_delay: Duration::from_millis(300), half_open: Duration::from_secs(15),
-            idle: Duration::from_secs(60), max_pipe_life: Duration::from_secs(24 * 3600), preauth: PreLimits::default(), upgrades_per_min: 60, pipe_rate_bytes_per_s: 2 * 1024 * 1024, pipe_burst_bytes: 8 * 1024 * 1024 }
+            idle: Duration::from_secs(60), max_pipe_life: Duration::from_secs(24 * 3600), preauth: PreLimits::default(), upgrades_per_min: 60, upgrade_table_keys: 200_000, pipe_rate_bytes_per_s: 2 * 1024 * 1024, pipe_burst_bytes: 8 * 1024 * 1024 }
     }
 }
 
@@ -108,7 +110,7 @@ fn hex16(s: &str) -> Option<[u8; 16]> { let v = hex::decode(s).ok()?; v.try_into
 
 impl Relay {
     pub fn new(cfg: Config, wall_now_ms: u64) -> Arc<Relay> {
-        Arc::new(Relay { preauth: Mutex::new(Preauth::new(cfg.preauth)), upgrades: Mutex::new(WindowLimiter::new(cfg.upgrades_per_min, 60_000, 1_000_000)), cfg, hosts: Mutex::new(HashMap::new()), conns: Mutex::new(HashMap::new()), start: Instant::now(), wall0_ms: wall_now_ms, metrics: Metrics::default() })
+        Arc::new(Relay { preauth: Mutex::new(Preauth::new(cfg.preauth)), upgrades: Mutex::new(WindowLimiter::new(cfg.upgrades_per_min, 60_000, Caps::with_share(cfg.upgrade_table_keys, 5))), cfg, hosts: Mutex::new(HashMap::new()), conns: Mutex::new(HashMap::new()), start: Instant::now(), wall0_ms: wall_now_ms, metrics: Metrics::default() })
     }
     /// stand-in for `safe_now`: wall time at start plus monotonic elapsed (the durable revocation clock replaces this).
     pub fn now_ms(&self) -> u64 { self.wall0_ms + self.start.elapsed().as_millis() as u64 }
@@ -143,8 +145,8 @@ impl Relay {
             match self.lookup_waiting(&cid) { Some(h) => Some((cid, h)), None => { let _ = io.write_all(http::NOT_FOUND).await; return; } }
         } else { None };
         // per-IP upgrades per minute (IPv4 exact, IPv6 by /64)
-        let ukey = { let mut k = [0u8; 9]; match ip { IpAddr::V4(a) => { k[0] = 4; k[1..5].copy_from_slice(&a.octets()); } IpAddr::V6(a) => { k[0] = 6; k[1..9].copy_from_slice(&a.octets()[..8]); } } k };
-        if !self.upgrades.lock().unwrap().allow(&ukey, self.mono_ms()) { self.metrics.upgrades_refused.fetch_add(1, Ordering::Relaxed); let _ = io.write_all(http::NOT_FOUND).await; return; }
+        let (ukey, g1, g2) = ip_keys(ip);
+        if !self.upgrades.lock().unwrap().allow(&ukey, g1, g2, self.mono_ms()) { self.metrics.upgrades_refused.fetch_add(1, Ordering::Relaxed); let _ = io.write_all(http::NOT_FOUND).await; return; }
         let pk = match kind { 0 => PreKind::C2, 1 => PreKind::A2, _ => PreKind::HostDoor };
         let ticket = self.preauth.lock().unwrap().enter(pk, ip);
         let Ok(ticket) = ticket else { self.metrics.preauth_refused.fetch_add(1, Ordering::Relaxed); let _ = io.write_all(http::NOT_FOUND).await; return; };
