@@ -45,13 +45,15 @@ pub fn next_backoff(prev: Duration) -> Duration { (prev * 2).clamp(BACKOFF_MIN, 
 /// pre-auth budgets apply. A failing `accept` (for example out of descriptors) backs off instead of spinning.
 /// With `tls = None` the socket is served as plain TCP (self-hosting behind a TLS-terminating proxy the operator trusts).
 pub async fn serve<L: Accept>(relay: Arc<Relay>, listener: L, tls: Option<TlsAcceptor>, max_conns: usize) {
-    let slots = Arc::new(Semaphore::new(max_conns));
+    let slots = Arc::new(Semaphore::new(max_conns.clamp(1, Semaphore::MAX_PERMITS)));
     let mut backoff = Duration::ZERO;
     loop {
         let (sock, peer) = match listener.accept().await {
             Ok(x) => { backoff = Duration::ZERO; x }
             Err(_) => { backoff = next_backoff(backoff); tokio::time::sleep(backoff).await; continue; }
         };
+        // the deadline starts here, at accept, not when the task below is first scheduled
+        let accepted = tokio::time::Instant::now();
         let Ok(permit) = slots.clone().try_acquire_owned() else { drop(sock); continue };
         let relay = relay.clone();
         let tls = tls.clone();
@@ -60,11 +62,10 @@ pub async fn serve<L: Accept>(relay: Arc<Relay>, listener: L, tls: Option<TlsAcc
             let ip = peer.ip();
             let _ = sock.set_nodelay(true);
             let budget = relay.cfg.head_wait;
-            let started = tokio::time::Instant::now();
             match tls {
-                None => relay.handle_within(Box::new(sock) as Box<dyn Io>, ip, budget).await,
-                Some(acc) => if let Ok(Ok(s)) = tokio::time::timeout(budget, acc.accept(sock)).await {
-                    relay.handle_within(Box::new(s) as Box<dyn Io>, ip, budget.saturating_sub(started.elapsed())).await
+                None => relay.handle_within(Box::new(sock) as Box<dyn Io>, ip, budget.saturating_sub(accepted.elapsed())).await,
+                Some(acc) => if let Ok(Ok(s)) = tokio::time::timeout_at(accepted + budget, acc.accept(sock)).await {
+                    relay.handle_within(Box::new(s) as Box<dyn Io>, ip, budget.saturating_sub(accepted.elapsed())).await
                 },
             }
         });

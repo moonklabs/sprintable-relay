@@ -79,7 +79,7 @@ async fn a_stalled_tls_handshake_is_dropped_after_the_head_budget() {
 
 #[tokio::test]
 async fn a_flood_of_half_open_connections_is_capped_and_the_cap_frees_up() {
-    let (c, k, _) = cert();
+    let (c, k, der) = cert();
     let mut cfg = Config::new(p::aud_hash("wss://relay.test"));
     cfg.head_wait = Duration::from_millis(400);
     let relay = Relay::new(cfg, wall());
@@ -100,6 +100,13 @@ async fn a_flood_of_half_open_connections_is_capped_and_the_cap_frees_up() {
     let r = tokio::time::timeout(Duration::from_millis(1500), fourth.read(&mut b)).await.expect("a socket is accepted again and then dropped by the budget");
     assert!(matches!(r, Ok(0) | Err(_)));
     drop(held);
+    // a released permit means a full TLS request is served; a leaked one would keep the cap at zero and refuse it
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut s = connector(der).connect(ServerName::try_from("relay.test").unwrap(), tcp).await.expect("handshake after the cap freed up");
+    s.write_all(b"GET /health HTTP/1.1\r\nHost: relay.test\r\n\r\n").await.unwrap();
+    let mut out = Vec::new(); let _ = tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut out)).await;
+    assert!(String::from_utf8_lossy(&out).starts_with("HTTP/1.1 200"));
 }
 
 struct Failing(std::sync::atomic::AtomicU64);
@@ -150,4 +157,46 @@ fn key_and_certificate_errors_are_fixed_texts_that_never_quote_the_file() {
     assert_eq!(e, "private key file is not a readable PEM private key (its contents are not shown)");
     let e = tls::acceptor_from_pem(b"-----BEGIN CERTIFICATE-----\nCERTMARKER!!\n-----END CERTIFICATE-----\n", b"").err().expect("rejected");
     assert_eq!(e, "certificate file is not a readable PEM certificate chain");
+}
+
+/// Accepts one real connection, then blocks the (single) runtime thread before the loop can start the connection's task,
+/// the way a starved worker would.
+struct SlowStart { real: tokio::net::TcpListener, calls: std::sync::atomic::AtomicU32, delay: Duration }
+impl tls::Accept for SlowStart {
+    async fn accept(&self) -> std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> {
+        if self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 { return self.real.accept().await; }
+        std::thread::sleep(self.delay);
+        std::future::pending().await
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_deadline_starts_at_accept_not_when_the_task_gets_to_run() {
+    let (c, k, _) = cert();
+    let mut cfg = Config::new(p::aud_hash("wss://relay.test"));
+    cfg.head_wait = Duration::from_millis(800);
+    let relay = Relay::new(cfg, wall());
+    let real = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = real.local_addr().unwrap();
+    let acc = tls::acceptor_from_pem(c.as_bytes(), k.as_bytes()).unwrap();
+    tokio::spawn(tls::serve(relay, SlowStart { real, calls: 0.into(), delay: Duration::from_millis(700) }, Some(acc), 10));
+    let t = std::time::Instant::now();
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut b = [0u8; 8];
+    let r = tokio::time::timeout(Duration::from_millis(2000), s.read(&mut b)).await.expect("the server gave up");
+    assert!(matches!(r, Ok(0) | Err(_)));
+    assert!(t.elapsed() < Duration::from_millis(1250), "took {:?}: the budget restarted when the task first ran", t.elapsed());
+}
+
+#[tokio::test]
+async fn an_absurd_connection_cap_given_to_the_library_is_clamped_not_a_panic() {
+    let relay = Relay::new(Config::new(p::aud_hash("wss://relay.test")), wall());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let h = tokio::spawn(tls::serve(relay, l, None, usize::MAX));
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s.write_all(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+    let mut out = Vec::new(); let _ = tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut out)).await;
+    assert!(String::from_utf8_lossy(&out).starts_with("HTTP/1.1 200"), "the accept loop died: {}", String::from_utf8_lossy(&out));
+    assert!(!h.is_finished());
 }
