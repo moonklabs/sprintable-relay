@@ -41,7 +41,7 @@ pub struct Caps {
 }
 impl Caps {
     /// `max_keys` with a level-1 cap of 256 and a level-2 share of `share_pct` % (at least 1).
-    pub fn with_share(max_keys: usize, share_pct: usize) -> Caps { Caps { max_keys, per_group1: 256, per_group2: (max_keys * share_pct / 100).max(1) } }
+    pub fn with_share(max_keys: usize, share_pct: usize) -> Caps { Caps { max_keys, per_group1: 256, per_group2: ((max_keys as u128 * share_pct.min(100) as u128 / 100) as usize).max(1) } }
 }
 
 /// expired events dropped inline per call; a bigger pass runs when the table is full and housekeeping does the rest
