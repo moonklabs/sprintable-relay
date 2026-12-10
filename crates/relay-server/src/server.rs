@@ -232,12 +232,12 @@ impl Relay {
             let wait = if shared.is_none() { self.cfg.c2_wait } else if shared.as_ref().map_or(false, |h| h.lock().unwrap().control.phase() == relay_core::control::Phase::Open) { Duration::from_secs(3600) } else { self.cfg.c8_wait };
             let msg = tokio::select! {
                 m = tokio::time::timeout(wait, ws.next()) => match m { Ok(Some(Ok(m))) => m, _ => break },
-                f = ctl_rx.recv() => { match f { Some(f) => { if ws.send(Message::binary(f)).await.is_err() { break; } continue; } None => break } }
+                f = ctl_rx.recv() => { match f { Some(f) => { if !Self::send_or_closed(&mut ws, Message::binary(f), &mut kill_rx, self.cfg.idle).await { break; } continue; } None => break } }
                 _ = kill_rx.changed() => break,
             };
             let bytes = match msg {
                 Message::Binary(b) => b,
-                Message::Ping(_) => { let _ = ws.flush().await; continue; }
+                Message::Ping(_) => { if !Self::flush_or_closed(&mut ws, &mut kill_rx, self.cfg.idle).await { break; } continue; }
                 Message::Pong(_) => continue,
                 _ => break,
             };
@@ -316,7 +316,13 @@ impl Relay {
                 _ = close_rx.changed() => break None,
                 m = ws.next() => match m {
                     Some(Ok(Message::Binary(b))) if first.is_none() && self.cfg.first_msg_lens.contains(&b.len()) => first = Some(b.to_vec()),
-                    Some(Ok(Message::Ping(_))) => { let _ = ws.flush().await; }
+                    Some(Ok(Message::Ping(_))) => {
+                        // bounded by the slot's close signal and the half-open deadline like every other wait here
+                        tokio::select! {
+                            ok = Self::flush_or_closed(&mut ws, &mut close_rx, self.cfg.half_open) => if !ok { break None },
+                            _ = &mut half_open => break None,
+                        }
+                    }
                     Some(Ok(Message::Pong(_))) => {}
                     _ => break None,
                 },
@@ -439,7 +445,24 @@ impl Relay {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::duplex;
+    use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn a_control_connection_stuck_in_a_ping_flush_is_dropped_within_the_limit() {
+        let mut cfg = Config::new([0u8; 32]);
+        cfg.idle = Duration::from_millis(500);
+        let relay = Relay::new(cfg, 0);
+        let (mut client, server) = duplex(512);
+        let r = relay.clone();
+        let h = tokio::spawn(async move { r.handle(Box::new(server), "127.0.0.1".parse().unwrap()).await });
+        client.write_all(b"GET /r/v1/host HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").await.unwrap();
+        let mut head = Vec::new(); let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") { client.read_exact(&mut b).await.unwrap(); head.push(b[0]); }
+        let mut ws = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let _c1 = ws.next().await; // after this the client never reads again
+        for _ in 0..2_000 { if tokio::time::timeout(Duration::from_millis(100), ws.send(Message::Ping(Vec::new().into()))).await.map_or(true, |r| r.is_err()) { break; } }
+        tokio::time::timeout(Duration::from_secs(10), h).await.expect("the stuck control connection was dropped").unwrap();
+    }
 
     async fn ws_pair(cap: usize) -> (Ws, tokio::io::DuplexStream) {
         let (a, b) = duplex(cap);

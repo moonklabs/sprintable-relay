@@ -235,3 +235,19 @@ fn an_established_pairing_pipe_is_closed_when_its_lease_ends_before_the_token_fr
     // one failed attempt was counted, and the token is usable again only now that the old pipe is gone
     assert!(h.admit(&open(), &mut rnd, &preq(7, 304_000, "10.0.1.1")).is_ok());
 }
+
+#[test]
+fn a_token_cannot_be_reused_between_its_lease_end_and_the_close_of_the_old_pipe() {
+    // the token lives past the 5-minute offer; nothing has ticked since the lease ended
+    let mut h = HostEntry::new(8);
+    let mut r = preq(8, 0, "10.0.0.1"); r.token_exp_ms = r.now_ms + 420_000;
+    let g = h.admit(&open(), &mut rnd, &r).unwrap();
+    assert!(h.pipe_established(&g.conn_id, 1_000));
+    let mut again = preq(8, 300_001, "10.0.1.1"); again.token_exp_ms = again.now_ms + 120_000;
+    assert!(h.admit(&open(), &mut rnd, &again).is_err(), "the old pipe still stands: no second lease");
+    assert_eq!(h.slot_count(), 1);
+    assert!(!h.pipe_established(&[9u8; 16], 300_001), "and nothing else can claim for it");
+    // once the host tick has closed the old pipe, the token is free again
+    assert_eq!(h.tick(300_001), vec![g.conn_id]);
+    assert!(h.admit(&open(), &mut rnd, &again).is_ok());
+}
