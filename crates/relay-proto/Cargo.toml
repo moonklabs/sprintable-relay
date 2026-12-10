@@ -1,0 +1,9 @@
+[package]
+name = "relay-proto"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+p256.workspace = true
+sha2.workspace = true
+idna.workspace = true

@@ -1,0 +1,11 @@
+[package]
+name = "relay-vectors"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+relay-proto = { path = "../relay-proto" }
+p256.workspace = true
+sha2.workspace = true
+hex.workspace = true
+serde_json.workspace = true

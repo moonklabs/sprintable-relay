@@ -1,0 +1,958 @@
+{
+  "app_key_hash_2": "5175197a3ebc0e26d69706499bb78990a08dbef189136424762c97c32c8967a1",
+  "authority": {
+    "negative": [
+      {
+        "expect": "reject",
+        "input": "wss://Relay.example"
+      },
+      {
+        "expect": "reject",
+        "input": "wss://relay.example."
+      },
+      {
+        "expect": "reject",
+        "input": "wss://relay.example/"
+      },
+      {
+        "expect": "reject",
+        "input": "wss://relay.example/path"
+      },
+      {
+        "expect": "reject",
+        "input": "wss://relay.example?x=1"
+      },
+      {
+        "expect": "reject",
+        "input": "wss://u@relay.example"
+      },
+      {
+        "expect": "reject",
+        "input": "wss://relay.example%41"
+      },
+      {
+        "expect": "reject",
+        "input": "wss://relay.example:0"
+      },
+      {
+        "expect": "reject",
+        "input": "wss://relay.example:65536"
+      },
+      {
+        "expect": "reject",
+        "input": "wss://relay.example:0443"
+      },
+      {
+        "expect": "reject",
+        "input": "wss://[2001:0db8::1]"
+      },
+      {
+        "expect": "reject",
+        "input": "wss://[2001:DB8::1]"
+      },
+      {
+        "expect": "reject",
+        "input": "wss://2001:db8::1"
+      },
+      {
+        "expect": "reject",
+        "input": "ws://relay.example"
+      },
+      {
+        "expect": "reject",
+        "input": "wss://"
+      },
+      {
+        "expect": "reject",
+        "input": "wss://relay.example:"
+      },
+      {
+        "expect": "reject",
+        "input": "wss://rel ay.example"
+      }
+    ],
+    "positive": [
+      {
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "canonical": "wss://relay.example",
+        "input": "https://relay.example"
+      },
+      {
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "canonical": "wss://relay.example",
+        "input": "wss://relay.example:443"
+      },
+      {
+        "aud_hash": "422e6bd6c9cd23ffb4ddf3c1ce0fb72183f84a4db68d1727131b4599fe9dee86",
+        "canonical": "wss://relay.example:8443",
+        "input": "wss://relay.example:8443"
+      },
+      {
+        "aud_hash": "420be4ecce5600b38e89de867a65bb6057e6de0f4968efb2e94ab8abd58a93c1",
+        "canonical": "wss://xn--bcher-kva.example",
+        "input": "wss://bücher.example"
+      },
+      {
+        "aud_hash": "8c10d0952575a52241f34f99e22fd2fa58e44bf6ab6d04640e4c7557d8c4f99b",
+        "canonical": "wss://[2001:db8::1]",
+        "input": "wss://[2001:db8::1]"
+      },
+      {
+        "aud_hash": "f9d0f7c1a48cf0dc1842365d777bc49466d813d1525ed233b08ae4cdbb922ab5",
+        "canonical": "wss://[2001:db8::1]:8443",
+        "input": "wss://[2001:db8::1]:8443"
+      },
+      {
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "canonical": "wss://relay.example",
+        "input": "https://relay.example:443"
+      }
+    ]
+  },
+  "c6_until": {
+    "bound_ms": 1802678400000,
+    "max_token_ttl_s": 2592000,
+    "now_ms": 1800000000000,
+    "ok": [
+      1802678400000
+    ],
+    "overflow": {
+      "max_token_ttl_s": 4294967295,
+      "now_ms": 18446744073709551605,
+      "ok": false,
+      "until_ms": 18446744073709551615
+    },
+    "reject": [
+      1802678400001,
+      18446744073709551615
+    ]
+  },
+  "first_message": {
+    "allowed": [
+      125,
+      51
+    ],
+    "cases": [
+      {
+        "len": 51,
+        "ok": true
+      },
+      {
+        "len": 125,
+        "ok": true
+      },
+      {
+        "len": 50,
+        "ok": false
+      },
+      {
+        "len": 52,
+        "ok": false
+      },
+      {
+        "len": 124,
+        "ok": false
+      },
+      {
+        "len": 126,
+        "ok": false
+      },
+      {
+        "len": 1,
+        "ok": false
+      },
+      {
+        "len": 1024,
+        "ok": false
+      },
+      {
+        "len": 1025,
+        "ok": false
+      }
+    ],
+    "max": 1024
+  },
+  "fixed": {
+    "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+    "authority": "wss://relay.example",
+    "cap": "391663b7c15cbd406cbd0c278759762491bb09853b231ae018d87f70cbefbb3a",
+    "conn_id": "42922f2d6e3b0671b86dd0cdb44d4566",
+    "keys": {
+      "app": {
+        "host_id_or_app_key_hash": "aa2522a90749592e47f35e3b2fb971c43600b2d0a53c203d7ae1dfcf23c47f51",
+        "private_hex": "942800e66e8c7e04c4cbd94f4bb406f23e87f567cbece059ff7fbe4105a78989",
+        "pub_raw": "04b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba"
+      },
+      "app2": {
+        "host_id_or_app_key_hash": "5175197a3ebc0e26d69706499bb78990a08dbef189136424762c97c32c8967a1",
+        "private_hex": "6788502f1ad776c4e02c443443f5770ccd38d9397f4814ab0f82017d6cdf3e3d",
+        "pub_raw": "04c44ac034a9025142c818daf0542e423ab38ed9e7db3239d320b597cef85225ad87b4e6abc509856a39964acffdb69dba133e8c21cddbfa0cf8f345d2d2f9ff38"
+      },
+      "host": {
+        "host_id_or_app_key_hash": "7855205e3f40852d5ff6cdbe8eece831343f961c1ef0d532af3031055ea91b82",
+        "private_hex": "3c00d4084d3676f30b995fb5971bec251a61d4065532dcda9fce20bbb96926c8",
+        "pub_raw": "0444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f6"
+      },
+      "other_host": {
+        "host_id_or_app_key_hash": "38c986c504b7515e974f85b05e85f9538ca9530585fca91bc8f3f1c0d769c0c5",
+        "private_hex": "01ad22a9c06626ea91cd1d08048aa31e718810cd9ab054f0535ac2a1d81bb3a1",
+        "pub_raw": "04019cb300f11c7aca5ea0ddcb978c1482aff379fa6ce4f7188dd8ce5814583bf729a2b0de7311495dba6db6ee0df905b65767e58ecb93617ded0a5bcc5f7ca1d4"
+      }
+    },
+    "max_token_ttl_s": 2592000,
+    "nonces": {
+      "a1": "be0ba785e74704936027ff843f1aec1df22c7f8361f6eb1693d3aed68854f8bb",
+      "c1": "930c13409f53a0787916a460cbecaee1f68e082ca4abaad36aa2e552a04c9084"
+    },
+    "now_ms": 1800000000000,
+    "other_aud_hash": "cafe92875909141259d0ff1fde7a2758036f101e22105ac08a73224d71e21185",
+    "pow_bits": 12,
+    "relay_ms": 1800000000000,
+    "rpow_bits": 10,
+    "ver": 1
+  },
+  "labels": {
+    "app": {
+      "ascii": "sprintable/relay/v1/app",
+      "bytes_hex": "737072696e7461626c652f72656c61792f76312f61707000"
+    },
+    "claim": {
+      "ascii": "sprintable/relay/v1/claim",
+      "bytes_hex": "737072696e7461626c652f72656c61792f76312f636c61696d00"
+    },
+    "pgrant": {
+      "ascii": "sprintable/relay/v1/pgrant",
+      "bytes_hex": "737072696e7461626c652f72656c61792f76312f706772616e7400"
+    },
+    "pow": {
+      "ascii": "sprintable/relay/v1/pow",
+      "bytes_hex": "737072696e7461626c652f72656c61792f76312f706f7700"
+    },
+    "prevoke": {
+      "ascii": "sprintable/relay/v1/prevoke",
+      "bytes_hex": "737072696e7461626c652f72656c61792f76312f707265766f6b6500"
+    },
+    "push": {
+      "ascii": "sprintable/relay/v1/push",
+      "bytes_hex": "737072696e7461626c652f72656c61792f76312f7075736800"
+    },
+    "reg": {
+      "ascii": "sprintable/relay/v1/reg",
+      "bytes_hex": "737072696e7461626c652f72656c61792f76312f72656700"
+    },
+    "rpow": {
+      "ascii": "sprintable/relay/v1/rpow",
+      "bytes_hex": "737072696e7461626c652f72656c61792f76312f72706f7700"
+    },
+    "token": {
+      "ascii": "sprintable/relay/v1/token",
+      "bytes_hex": "737072696e7461626c652f72656c61792f76312f746f6b656e00"
+    }
+  },
+  "layouts": {
+    "A1": 42,
+    "A2": 308,
+    "C1": 43,
+    "C10": 17,
+    "C2": 139,
+    "C3": 16,
+    "C4": 81,
+    "C5": 17,
+    "C6": 41,
+    "C7": 4,
+    "C8": 3,
+    "C9": 1,
+    "claim": 96,
+    "grant_fixed": 223,
+    "prevoke": 138,
+    "token": 178
+  },
+  "negative": [
+    {
+      "context": {
+        "a1_nonce": "be0ba785e74704936027ff843f1aec1df22c7f8361f6eb1693d3aed68854f8bb",
+        "a1_ver": 1,
+        "address_host_id": "7855205e3f40852d5ff6cdbe8eece831343f961c1ef0d532af3031055ea91b82",
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "max_token_ttl_s": 2592000,
+        "now_ms": 1800000000000
+      },
+      "expect": "bad_message",
+      "hex": "02010444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f6aa2522a90749592e47f35e3b2fb971c43600b2d0a53c203d7ae1dfcf23c47f51000001a3185c4c18000001a3b2db1418a09c4da7ffa3f87c86d8c33c443d1068bb0c095a22c40d96ad388de9d38647a72623fb69d1c519fe6f4820115a38c6d4cd8136198b9519fce1b9719131e2892904b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba593cb44f28410831cb5b45f6c3e1f8a4a38317af5784fb4e4de3200aa92d10e73abddb38f2aa0bfc34626bc4967bc6c7a8186e97b2fb658d3763331ba4ca655700",
+      "id": "a2-309-bytes-outer-ver-field-added",
+      "kind": "a2"
+    },
+    {
+      "context": {
+        "a1_nonce": "be0ba785e74704936027ff843f1aec1df22c7f8361f6eb1693d3aed68854f8bb",
+        "a1_ver": 1,
+        "address_host_id": "7855205e3f40852d5ff6cdbe8eece831343f961c1ef0d532af3031055ea91b82",
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "max_token_ttl_s": 2592000,
+        "now_ms": 1800000000000
+      },
+      "expect": "bad_message",
+      "hex": "02010444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f6aa2522a90749592e47f35e3b2fb971c43600b2d0a53c203d7ae1dfcf23c47f51000001a3185c4c18000001a3b2db1418a09c4da7ffa3f87c86d8c33c443d1068bb0c095a22c40d96ad388de9d38647a72623fb69d1c519fe6f4820115a38c6d4cd8136198b9519fce1b9719131e2892904b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba593cb44f28410831cb5b45f6c3e1f8a4a38317af5784fb4e4de3200aa92d10e73abddb38f2aa0bfc34626bc4967bc6c7a8186e97b2fb658d3763331ba4ca65",
+      "id": "a2-307-bytes",
+      "kind": "a2"
+    },
+    {
+      "context": {
+        "a1_nonce": "be0ba785e74704936027ff843f1aec1df22c7f8361f6eb1693d3aed68854f8bb",
+        "a1_ver": 1,
+        "address_host_id": "7855205e3f40852d5ff6cdbe8eece831343f961c1ef0d532af3031055ea91b82",
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "max_token_ttl_s": 2592000,
+        "now_ms": 1800000000000
+      },
+      "expect": "refused_auth",
+      "hex": "02020444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f6aa2522a90749592e47f35e3b2fb971c43600b2d0a53c203d7ae1dfcf23c47f51000001a3185c4c18000001a3b2db141803a2c98d462f052e95bc708016834012a445c5b19fd40820ada818f1b731516f38f71bae6bf5609d6dd7c646bf84dbe5800a81d00f9bad76a893fd9ad40cf88604b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba9228ee5d307320a33cd8ca3006fedb3c673a914ebe40579a3c721bdbb1920f427363a801692a423415a95c3fc4fc271ffa2af9e71ca058d5e26f5c5fac002523",
+      "id": "a2-token-ver-2-vs-a1-ver-1",
+      "kind": "a2"
+    },
+    {
+      "context": {
+        "a1_nonce": "be0ba785e74704936027ff843f1aec1df22c7f8361f6eb1693d3aed68854f8bb",
+        "a1_ver": 1,
+        "address_host_id": "63fe4409e61264f7c8fcee4a335081e841d47faf1b83005f245e7723e77b7baa",
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "max_token_ttl_s": 2592000,
+        "now_ms": 1800000000000
+      },
+      "expect": "refused_auth",
+      "hex": "02010444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9318920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f6aa2522a90749592e47f35e3b2fb971c43600b2d0a53c203d7ae1dfcf23c47f51000001a3185c4c18000001a3b2db1418a09c4da7ffa3f87c86d8c33c443d1068bb0c095a22c40d96ad388de9d38647a72623fb69d1c519fe6f4820115a38c6d4cd8136198b9519fce1b9719131e2892904b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba53e62ae6740c58865f003759d63ca50ff0c468ebfa98e2763197292a7921ca9063595a04dffad411033f07ea6669f04a5103c197589f6d7975ae05619beedd27",
+      "id": "a2-token-host-point-off-curve",
+      "kind": "a2"
+    },
+    {
+      "context": {
+        "a1_nonce": "be0ba785e74704936027ff843f1aec1df22c7f8361f6eb1693d3aed68854f8bb",
+        "a1_ver": 1,
+        "address_host_id": "7855205e3f40852d5ff6cdbe8eece831343f961c1ef0d532af3031055ea91b82",
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "max_token_ttl_s": 2592000,
+        "now_ms": 1800000000000
+      },
+      "expect": "refused_auth",
+      "hex": "02010444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f6aa2522a90749592e47f35e3b2fb971c43600b2d0a53c203d7ae1dfcf23c47f51000001a3185c4c18000001a3b2db1418a09c4da7ffa3f87c86d8c33c443d1068bb0c095a22c40d96ad388de9d38647a72623fb69d1c519fe6f4820115a38c6d4cd8136198b9519fce1b9719131e2892904b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba3044022028410831cb5b45f6c3e1f8a4a38317af5784fb4e4de3200aa92d10e73abddb38f2aa0bfc34626bc4967bc6c7a8186e97b2fb658d3763331ba4ca6557",
+      "id": "a2-sigA-der-shaped",
+      "kind": "a2"
+    },
+    {
+      "context": {
+        "a1_nonce": "be0ba785e74704936027ff843f1aec1df22c7f8361f6eb1693d3aed68854f8bb",
+        "a1_ver": 1,
+        "address_host_id": "7855205e3f40852d5ff6cdbe8eece831343f961c1ef0d532af3031055ea91b82",
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "max_token_ttl_s": 2592000,
+        "now_ms": 1800000000000
+      },
+      "expect": "refused_auth",
+      "hex": "02010444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f6aa2522a90749592e47f35e3b2fb971c43600b2d0a53c203d7ae1dfcf23c47f51000001a3185c4c18000001a3b2db1418a09c4da7ffa3f87c86d8c33c443d1068bb0c095a22c40d96ad388de9d38647a72623fb69d1c519fe6f4820115a38c6d4cd8136198b9519fce1b9719131e2892904b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba00000000000000000000000000000000000000000000000000000000000000003abddb38f2aa0bfc34626bc4967bc6c7a8186e97b2fb658d3763331ba4ca6557",
+      "id": "a2-sigA-r-zero",
+      "kind": "a2"
+    },
+    {
+      "context": {
+        "a1_nonce": "be0ba785e74704936027ff843f1aec1df22c7f8361f6eb1693d3aed68854f8bb",
+        "a1_ver": 1,
+        "address_host_id": "7855205e3f40852d5ff6cdbe8eece831343f961c1ef0d532af3031055ea91b82",
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "max_token_ttl_s": 2592000,
+        "now_ms": 1800000000000
+      },
+      "expect": "refused_auth",
+      "hex": "02010444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f6aa2522a90749592e47f35e3b2fb971c43600b2d0a53c203d7ae1dfcf23c47f51000001a3185c4c18000001a3b2db1418a09c4da7ffa3f87c86d8c33c443d1068bb0c095a22c40d96ad388de9d38647a72623fb69d1c519fe6f4820115a38c6d4cd8136198b9519fce1b9719131e2892904b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba593cb44f28410831cb5b45f6c3e1f8a4a38317af5784fb4e4de3200aa92d10e7c54224c60d55f404cb9d943b6984393814ce8c15f41c38f7bc5697a75798bffa",
+      "id": "a2-sigA-high-s",
+      "kind": "a2"
+    },
+    {
+      "context": {
+        "a1_nonce": "be0ba785e74704936027ff843f1aec1df22c7f8361f6eb1693d3aed68854f8bb",
+        "a1_ver": 1,
+        "address_host_id": "7855205e3f40852d5ff6cdbe8eece831343f961c1ef0d532af3031055ea91b82",
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "max_token_ttl_s": 2592000,
+        "now_ms": 1800000000000
+      },
+      "expect": "refused_auth",
+      "hex": "02010444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f60000000000000000000000000000000000000000000000000000000000000000000001a3185c4c18000001a31860dff8cfbcf3e61c2e968aa3dec1086f55eb41d818f12ef71295be1d630e2ecfa8f255f752f3cb4ee8d5116e1d8c0d47c6073b003e7a010a54a78ccecba719a4f8ccb404b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba4448d945d69477a961db24de8de70f640f1394fb36248b4378fcd75ac76df2c07719684fa06645b53da8ccf4a7725c5a91c6a77e70c94c067c28812689f1350d",
+      "id": "a2-pairing-token-sigT-high-s-variant",
+      "kind": "a2"
+    },
+    {
+      "context": {
+        "a1_nonce": "be0ba785e74704936027ff843f1aec1df22c7f8361f6eb1693d3aed68854f8bb",
+        "a1_ver": 1,
+        "address_host_id": "7855205e3f40852d5ff6cdbe8eece831343f961c1ef0d532af3031055ea91b82",
+        "aud_hash": "cafe92875909141259d0ff1fde7a2758036f101e22105ac08a73224d71e21185",
+        "max_token_ttl_s": 2592000,
+        "now_ms": 1800000000000
+      },
+      "expect": "refused_auth",
+      "hex": "02010444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f6aa2522a90749592e47f35e3b2fb971c43600b2d0a53c203d7ae1dfcf23c47f51000001a3185c4c18000001a3b2db1418a09c4da7ffa3f87c86d8c33c443d1068bb0c095a22c40d96ad388de9d38647a72623fb69d1c519fe6f4820115a38c6d4cd8136198b9519fce1b9719131e2892904b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba593cb44f28410831cb5b45f6c3e1f8a4a38317af5784fb4e4de3200aa92d10e73abddb38f2aa0bfc34626bc4967bc6c7a8186e97b2fb658d3763331ba4ca6557",
+      "id": "a2-different-aud",
+      "kind": "a2"
+    },
+    {
+      "context": {
+        "a1_nonce": "be0ba785e74704936027ff843f1aec1df22c7f8361f6eb1693d3aed68854f8bb",
+        "a1_ver": 1,
+        "address_host_id": "7855205e3f40852d5ff6cdbe8eece831343f961c1ef0d532af3031055ea91b82",
+        "aud_hash": "cafe92875909141259d0ff1fde7a2758036f101e22105ac08a73224d71e21185",
+        "max_token_ttl_s": 2592000,
+        "now_ms": 1800000000000
+      },
+      "expect": "refused_auth",
+      "hex": "02010444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f60000000000000000000000000000000000000000000000000000000000000000000001a3185c4c18000001a31860dff8cfbcf3e61c2e968aa3dec1086f55eb41d818f12ef71295be1d630e2ecfa8f25508ad0c33b1172aef91e273f2b839f8c4bca880ac9cc2f6f824ee23a9576a589d04b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfbadab6488e65528bd18a399a20635139bb979bb662ffe6e65567494eb9070f3d5635e44608471a58c8d8d101dcf776ed5e33603f4eaaa337ad9d3359f269ed3f79",
+      "id": "a2-pairing-token-used-on-another-relay",
+      "kind": "a2"
+    },
+    {
+      "context": {
+        "a1_nonce": "68682dacc1ee3d0b8f3906526a3827d2ada97f673215b730d1791dedbdabe078",
+        "a1_ver": 1,
+        "address_host_id": "7855205e3f40852d5ff6cdbe8eece831343f961c1ef0d532af3031055ea91b82",
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "max_token_ttl_s": 2592000,
+        "now_ms": 1800000000000
+      },
+      "expect": "refused_auth",
+      "hex": "02010444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f6aa2522a90749592e47f35e3b2fb971c43600b2d0a53c203d7ae1dfcf23c47f51000001a3185c4c18000001a3b2db1418a09c4da7ffa3f87c86d8c33c443d1068bb0c095a22c40d96ad388de9d38647a72623fb69d1c519fe6f4820115a38c6d4cd8136198b9519fce1b9719131e2892904b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba593cb44f28410831cb5b45f6c3e1f8a4a38317af5784fb4e4de3200aa92d10e73abddb38f2aa0bfc34626bc4967bc6c7a8186e97b2fb658d3763331ba4ca6557",
+      "id": "a2-different-nonce",
+      "kind": "a2"
+    },
+    {
+      "context": {
+        "a1_nonce": "be0ba785e74704936027ff843f1aec1df22c7f8361f6eb1693d3aed68854f8bb",
+        "a1_ver": 1,
+        "address_host_id": "38c986c504b7515e974f85b05e85f9538ca9530585fca91bc8f3f1c0d769c0c5",
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "max_token_ttl_s": 2592000,
+        "now_ms": 1800000000000
+      },
+      "expect": "refused_auth",
+      "hex": "02010444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f6aa2522a90749592e47f35e3b2fb971c43600b2d0a53c203d7ae1dfcf23c47f51000001a3185c4c18000001a3b2db1418a09c4da7ffa3f87c86d8c33c443d1068bb0c095a22c40d96ad388de9d38647a72623fb69d1c519fe6f4820115a38c6d4cd8136198b9519fce1b9719131e2892904b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba593cb44f28410831cb5b45f6c3e1f8a4a38317af5784fb4e4de3200aa92d10e73abddb38f2aa0bfc34626bc4967bc6c7a8186e97b2fb658d3763331ba4ca6557",
+      "id": "a2-different-host-id",
+      "kind": "a2"
+    },
+    {
+      "context": {
+        "a1_nonce": "be0ba785e74704936027ff843f1aec1df22c7f8361f6eb1693d3aed68854f8bb",
+        "a1_ver": 1,
+        "address_host_id": "7855205e3f40852d5ff6cdbe8eece831343f961c1ef0d532af3031055ea91b82",
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "max_token_ttl_s": 2592000,
+        "now_ms": 1802591999000
+      },
+      "expect": "token_expired",
+      "hex": "02010444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f6aa2522a90749592e47f35e3b2fb971c43600b2d0a53c203d7ae1dfcf23c47f51000001a3185c4c18000001a3b2db1418a09c4da7ffa3f87c86d8c33c443d1068bb0c095a22c40d96ad388de9d38647a72623fb69d1c519fe6f4820115a38c6d4cd8136198b9519fce1b9719131e2892904b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba593cb44f28410831cb5b45f6c3e1f8a4a38317af5784fb4e4de3200aa92d10e73abddb38f2aa0bfc34626bc4967bc6c7a8186e97b2fb658d3763331ba4ca6557",
+      "id": "a2-token-expired",
+      "kind": "a2"
+    },
+    {
+      "context": {
+        "a1_nonce": "be0ba785e74704936027ff843f1aec1df22c7f8361f6eb1693d3aed68854f8bb",
+        "a1_ver": 1,
+        "address_host_id": "7855205e3f40852d5ff6cdbe8eece831343f961c1ef0d532af3031055ea91b82",
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "max_token_ttl_s": 2592000,
+        "now_ms": 1799999878999
+      },
+      "expect": "refused_auth",
+      "hex": "02010444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f6aa2522a90749592e47f35e3b2fb971c43600b2d0a53c203d7ae1dfcf23c47f51000001a3185c4c18000001a3b2db1418a09c4da7ffa3f87c86d8c33c443d1068bb0c095a22c40d96ad388de9d38647a72623fb69d1c519fe6f4820115a38c6d4cd8136198b9519fce1b9719131e2892904b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba593cb44f28410831cb5b45f6c3e1f8a4a38317af5784fb4e4de3200aa92d10e73abddb38f2aa0bfc34626bc4967bc6c7a8186e97b2fb658d3763331ba4ca6557",
+      "id": "a2-token-nbf-in-future",
+      "kind": "a2"
+    },
+    {
+      "context": {
+        "a1_nonce": "be0ba785e74704936027ff843f1aec1df22c7f8361f6eb1693d3aed68854f8bb",
+        "a1_ver": 1,
+        "address_host_id": "7855205e3f40852d5ff6cdbe8eece831343f961c1ef0d532af3031055ea91b82",
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "max_token_ttl_s": 2592000,
+        "now_ms": 1800000000000
+      },
+      "expect": "refused_auth",
+      "hex": "02010444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f6aa2522a90749592e47f35e3b2fb971c43600b2d0a53c203d7ae1dfcf23c47f51000001a3185c4c18000001a3185c4c187c54be3cdbceed81010cfc326330dde1f92a66460b8fe9a12c0a794cfa978ddf1390ad8d9f1488eb341d3d79251a698e6cb9b31c9a2b856f60480d1c9fd6440c04b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba063a90bd4e0643b7781d7e7c080d42c197ba5b9ab80b0504e6df6c6f6507358e3651a6998f92ab0a31d5ca95080c1db1ac242fad53b49f6e9bc7769838f8bc30",
+      "id": "a2-token-exp-not-after-nbf",
+      "kind": "a2"
+    },
+    {
+      "context": {
+        "a1_nonce": "be0ba785e74704936027ff843f1aec1df22c7f8361f6eb1693d3aed68854f8bb",
+        "a1_ver": 1,
+        "address_host_id": "7855205e3f40852d5ff6cdbe8eece831343f961c1ef0d532af3031055ea91b82",
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "max_token_ttl_s": 2592000,
+        "now_ms": 1800000000000
+      },
+      "expect": "refused_auth",
+      "hex": "02010444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f6aa2522a90749592e47f35e3b2fb971c43600b2d0a53c203d7ae1dfcf23c47f51000001a3185c4c18000001a3b2db1419db2a49fdb306c3db93a9916f676ba20e480ea73b0d8d9af96e226713bb787d22464d9f0929f990bc15dac3e60477c3bb4421224df55cedde373ced107badb01704b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba6d74d5a3b94dec35b9f5b75eb4e19363e4569f4e82d68c7261e3fac4a916daf07feb27635c5fc0bbc3136e3102241590ee8a6efb514db9f84c25d9c16ccfecd5",
+      "id": "a2-token-ttl-over-cap",
+      "kind": "a2"
+    },
+    {
+      "context": {
+        "a1_nonce": "be0ba785e74704936027ff843f1aec1df22c7f8361f6eb1693d3aed68854f8bb",
+        "a1_ver": 1,
+        "address_host_id": "7855205e3f40852d5ff6cdbe8eece831343f961c1ef0d532af3031055ea91b82",
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "max_token_ttl_s": 2592000,
+        "now_ms": 1800000000000
+      },
+      "expect": "refused_auth",
+      "hex": "02010444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f6aa2522a90749592e47f35e3b2fb971c43600b2d0a53c203d7ae1dfcf23c47f51000001a3185c4c18000001a318933a97d18a24b6fdbf86a27a051ec3a752137b73403616a524f87f40b58da6c85815e635d397f6d761fb77794c13ef2fd261f2f022115cb3267da2312b4c3d66df06c104b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba5100dc70395d8db55e9623eeb08e168bf29ea2d8622535558d79b8461988b65e20c9dd5d4e82e927e731e638a9a18b060a3ecac04fbd8267bee0e0ed7426b627",
+      "id": "a2-token-ttl-under-one-hour",
+      "kind": "a2"
+    },
+    {
+      "context": {
+        "a1_nonce": "be0ba785e74704936027ff843f1aec1df22c7f8361f6eb1693d3aed68854f8bb",
+        "a1_ver": 1,
+        "address_host_id": "7855205e3f40852d5ff6cdbe8eece831343f961c1ef0d532af3031055ea91b82",
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "max_token_ttl_s": 2592000,
+        "now_ms": 1800000000000
+      },
+      "expect": "refused_auth",
+      "hex": "02010444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f6aa2522a90749592e47f35e3b2fb971c43600b2d0a53c203d7ae1dfcf23c47f510000000000000005fffffffffffffffffe6b791def7dd2f54a5a98184e95e41dc60b9e0319af6c04607c0621ea336dea34042792f1e88cc490173f5c9b19ac24c7fc93684a3d5e00b33b16c46e50214e04b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba12c1f30b0569bab74f8ebe8b64b56c240e06067c1e917bf8f88025e1ceaf1b673c5ec595725a9247bfe11271b157cb70d5966ec78812d5c41f14cc74f59e0376",
+      "id": "a2-token-time-overflow",
+      "kind": "a2"
+    },
+    {
+      "context": {
+        "a1_nonce": "be0ba785e74704936027ff843f1aec1df22c7f8361f6eb1693d3aed68854f8bb",
+        "a1_ver": 1,
+        "address_host_id": "7855205e3f40852d5ff6cdbe8eece831343f961c1ef0d532af3031055ea91b82",
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "max_token_ttl_s": 2592000,
+        "now_ms": 1800000000000
+      },
+      "expect": "refused_auth",
+      "hex": "02010444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f6aa2522a90749592e47f35e3b2fb971c43600b2d0a53c203d7ae1dfcf23c47f51000001a3185c4c18000001a3b2db1418a09c4da7ffa3f87c86d8c33c443d1068bb0c095a22c40d96ad388de9d38647a72623fb69d1c519fe6f4820115a38c6d4cd8136198b9519fce1b9719131e2892904c44ac034a9025142c818daf0542e423ab38ed9e7db3239d320b597cef85225ad87b4e6abc509856a39964acffdb69dba133e8c21cddbfa0cf8f345d2d2f9ff38d7d4d111a457ba9c4483139a2837cb9c6fcdeee576140f1b0d8a5d40fc0a674a6890f16baecdc56e4b297a71271ee16bf7774f64a17d4ccc0b7f6744e8742b77",
+      "id": "a2-token-app-key-hash-mismatch",
+      "kind": "a2"
+    },
+    {
+      "context": {
+        "a1_nonce": "be0ba785e74704936027ff843f1aec1df22c7f8361f6eb1693d3aed68854f8bb",
+        "a1_ver": 1,
+        "address_host_id": "7855205e3f40852d5ff6cdbe8eece831343f961c1ef0d532af3031055ea91b82",
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "max_token_ttl_s": 2592000,
+        "now_ms": 1800000000000
+      },
+      "expect": "refused_auth",
+      "hex": "02010444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f60000000000000000000000000000000000000000000000000000000000000000000001a3185c4c18000001a31860dff9480b504723d8ff9fa637fec2955d9aa1d88c3c65975c2c32c8e2c6a92aa715ca517e45d42739ed8f40183cc41a05a244cba8bccec7b441a14981180545519aff04b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba5d6bea1d23ca82c01ae64887566fa852146418e833ed2b5c575685376a95b2da702037e6599c01981318931e2c8f125ea0b83a17394e59aefa2490c4bbec780f",
+      "id": "a2-pairing-token-longer-than-offer-life",
+      "kind": "a2"
+    },
+    {
+      "context": {
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "c1_nonce": "930c13409f53a0787916a460cbecaee1f68e082ca4abaad36aa2e552a04c9084",
+        "c1_relay_ms": 1800000000000,
+        "c1_ver": 1,
+        "required_pow_bits": 12,
+        "socket_pow_bits": 12
+      },
+      "expect": "bad_message",
+      "hex": "02010444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f6fd7cc116292157f63ac916d275b98e24c4778cc6b9b88c949ab44d28e89e1dec7577d8a474b6ac1a131ba4ef61eb7d3a8d3cbc3e7ab585a4e555fe9a36f48a2500000000000011c700",
+      "id": "c2-139-plus-1",
+      "kind": "c2"
+    },
+    {
+      "context": {
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "c1_nonce": "930c13409f53a0787916a460cbecaee1f68e082ca4abaad36aa2e552a04c9084",
+        "c1_relay_ms": 1800000000000,
+        "c1_ver": 1,
+        "required_pow_bits": 12,
+        "socket_pow_bits": 12
+      },
+      "expect": "pow_invalid",
+      "hex": "02010444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f6fd7cc116292157f63ac916d275b98e24c4778cc6b9b88c949ab44d28e89e1dec7577d8a474b6ac1a131ba4ef61eb7d3a8d3cbc3e7ab585a4e555fe9a36f48a2500000000000011c8",
+      "id": "c2-pow-below-socket-bits",
+      "kind": "c2"
+    },
+    {
+      "context": {
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "c1_nonce": "930c13409f53a0787916a460cbecaee1f68e082ca4abaad36aa2e552a04c9084",
+        "c1_relay_ms": 1800000000000,
+        "c1_ver": 1,
+        "required_pow_bits": 13,
+        "socket_pow_bits": 12
+      },
+      "expect": "pow_invalid",
+      "hex": "02010444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f6fd7cc116292157f63ac916d275b98e24c4778cc6b9b88c949ab44d28e89e1dec7577d8a474b6ac1a131ba4ef61eb7d3a8d3cbc3e7ab585a4e555fe9a36f48a2500000000000011c7",
+      "id": "c2-socket-bits-lower-than-now-required",
+      "kind": "c2"
+    },
+    {
+      "context": {
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "c1_nonce": "930c13409f53a0787916a460cbecaee1f68e082ca4abaad36aa2e552a04c9084",
+        "c1_relay_ms": 1800000000000,
+        "c1_ver": 1,
+        "required_pow_bits": 12,
+        "socket_pow_bits": 12
+      },
+      "expect": "refused_auth",
+      "hex": "02010444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f65efbd7cb275b4a7c8f28f1feb0976b515ae7825b3252a24d5b603a1e77e358545c382a096772eeae347f657ce5375e4592c4accf8e2671b144a8b4dc6dbc643400000000000011c7",
+      "id": "c2-signed-by-another-host-key",
+      "kind": "c2"
+    },
+    {
+      "context": {
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "c1_nonce": "930c13409f53a0787916a460cbecaee1f68e082ca4abaad36aa2e552a04c9084",
+        "c1_relay_ms": 1800000000000,
+        "c1_ver": 1,
+        "required_pow_bits": 12,
+        "socket_pow_bits": 12
+      },
+      "expect": "refused_auth",
+      "hex": "02010444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f6fd7cc116292157f63ac916d275b98e24c4778cc6b9b88c949ab44d28e89e1dec8a88275a8b4953e6ece45b109e1482c52faa3e6f2c6218e00e63cc28c56e9b2c00000000000011c7",
+      "id": "c2-high-s",
+      "kind": "c2"
+    },
+    {
+      "context": {
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "conn_id": "42922f2d6e3b0671b86dd0cdb44d4566",
+        "expected_cap": "391663b7c15cbd406cbd0c278759762491bb09853b231ae018d87f70cbefbb3a",
+        "host_pub": "0444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f6"
+      },
+      "expect": "claim_invalid",
+      "hex": "391663b7c15cbd406cbd0c278759762491bb09853b231ae018d87f70cbefbb3a0804596d0f809a7e8c69a2911ca9ef792b3cbad61b4d869bdfc8253d9ab473482ada536ac625291475d949c44c61234566cb77417b8caf3e4bef74b6d0e4f6a1",
+      "id": "claim-cap-ok-sigC-wrong",
+      "kind": "claim"
+    },
+    {
+      "context": {
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "conn_id": "42922f2d6e3b0671b86dd0cdb44d4566",
+        "expected_cap": "391663b7c15cbd406cbd0c278759762491bb09853b231ae018d87f70cbefbb3a",
+        "host_pub": "0444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f6"
+      },
+      "expect": "cap_invalid",
+      "hex": "381663b7c15cbd406cbd0c278759762491bb09853b231ae018d87f70cbefbb3a0804596d0f809a7e8d69a2911ca9ef792b3cbad61b4d869bdfc8253d9ab473482ada536ac625291475d949c44c61234566cb77417b8caf3e4bef74b6d0e4f6a1",
+      "id": "claim-cap-wrong",
+      "kind": "claim"
+    },
+    {
+      "context": {
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "conn_id": "42922f2d6e3b0671b86dd0cdb44d4566",
+        "expected_cap": "391663b7c15cbd406cbd0c278759762491bb09853b231ae018d87f70cbefbb3a",
+        "host_pub": "0444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f6"
+      },
+      "expect": "claim_invalid",
+      "hex": "391663b7c15cbd406cbd0c278759762491bb09853b231ae018d87f70cbefbb3a0804596d0f809a7e8d69a2911ca9ef792b3cbad61b4d869bdfc8253d9ab473482ada536ac625291475d949c44c61234566cb77417b8caf3e4bef74b6d0e4f6",
+      "id": "claim-95-bytes",
+      "kind": "claim"
+    },
+    {
+      "context": {
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "conn_id": "42922f2d6e3b0671b86dd0cdb44d4566",
+        "expected_cap": "391663b7c15cbd406cbd0c278759762491bb09853b231ae018d87f70cbefbb3a",
+        "host_pub": "0444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f6"
+      },
+      "expect": "claim_invalid",
+      "hex": "391663b7c15cbd406cbd0c278759762491bb09853b231ae018d87f70cbefbb3a0804596d0f809a7e8d69a2911ca9ef792b3cbad61b4d869bdfc8253d9ab47348d525ac9439dad6ec8a26b63bb39edcba561b836c2b8aef46a7ca560c2b7e2eb0",
+      "id": "claim-high-s",
+      "kind": "claim"
+    },
+    {
+      "context": {
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "now_ms": 1800000000000
+      },
+      "expect": "bad_message",
+      "hex": "01010c733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb04b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba7855205e3f40852d5ff6cdbe8eece831343f961c1ef0d532af3031055ea91b826772616e742d303101002c707573682d746f6b656e2d303132333435363738396162636465662d66697865642d746573742d76616c7565000001a3185c4c18000001a33c68cc30fc5de764ef686264a933a41112f748c7df0ff0dcec7afc325121591e63298ee432b2b519dcb749eb3ab3c7ced9d0b76f8bc13e924dbb0ea6d5f44025770edd13",
+      "id": "grant-len-field-wrong",
+      "kind": "grant"
+    },
+    {
+      "context": {
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "now_ms": 1800000000000
+      },
+      "expect": "refused_auth",
+      "hex": "01010b733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb04b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba7855205e3f40852d5ff6cdbe8eece831343f961c1ef0d532af3031055ea91b826772616e742d303201002c707573682d746f6b656e2d303132333435363738396162636465662d66697865642d746573742d76616c7565000001a3185c4c18000001a33c68d40109cd59b3a56e282fce18454323adfb7c33d720f2b1e25b4a005c1b7b78ac1b5c300fa688a3588c7bdd4d176847f77964ec2b2438ecef7f501a7d580f38e96df7",
+      "id": "grant-exp-beyond-max-ttl",
+      "kind": "grant"
+    },
+    {
+      "context": {
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "now_ms": 1800000000000
+      },
+      "expect": "bad_message",
+      "hex": "01010b733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb04b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba7855205e3f40852d5ff6cdbe8eece831343f961c1ef0d532af3031055ea91b826772616e742d303303002c707573682d746f6b656e2d303132333435363738396162636465662d66697865642d746573742d76616c7565000001a3185c4c18000001a3185c53e813d30b7f38d2c2906dc2309581446da5c33dea02e31c55c714e78eb874599c6a32b6991ef7125627c8851393293e071a264dad889b4ff014a9f9e2df843d9226",
+      "id": "grant-platform-3",
+      "kind": "grant"
+    },
+    {
+      "context": {
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "now_ms": 1800000000000
+      },
+      "expect": "bad_message",
+      "hex": "01010b733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb04b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba7855205e3f40852d5ff6cdbe8eece831343f961c1ef0d532af3031055ea91b826772616e742d303401002c707573682d746f6b656e2d303132333435363738396162636465662d66697865642d746573742d76616c7565000001a3185c500a000001a3185c5005d904c3c1faa2143e5dea9c6e3a70a0f1f78fda19aef012a7acbb3629fd1e6e5a262376131b0ca05df35838e025f5a46e6b4eb30047a50ebcc881a8fd484f263b",
+      "id": "grant-nbf-after-exp",
+      "kind": "grant"
+    },
+    {
+      "context": {
+        "aud_hash": "cafe92875909141259d0ff1fde7a2758036f101e22105ac08a73224d71e21185",
+        "now_ms": 1800000000000
+      },
+      "expect": "refused_auth",
+      "hex": "01010b733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb04b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba7855205e3f40852d5ff6cdbe8eece831343f961c1ef0d532af3031055ea91b826772616e742d303101002c707573682d746f6b656e2d303132333435363738396162636465662d66697865642d746573742d76616c7565000001a3185c4c18000001a33c68cc30fc5de764ef686264a933a41112f748c7df0ff0dcec7afc325121591e63298ee432b2b519dcb749eb3ab3c7ced9d0b76f8bc13e924dbb0ea6d5f44025770edd13",
+      "id": "grant-other-aud",
+      "kind": "grant"
+    },
+    {
+      "context": {
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "now_ms": 1800000000000
+      },
+      "expect": "bad_message",
+      "hex": "01010b733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb04b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba7855205e3f40852d5ff6cdbe8eece831343f961c1ef0d532af3031055ea91b826772616e742d303101002c707573682d746f6b656e2d303132333435363738396162636465662d66697865642d746573742d76616c7565000001a3185c4c18000001a33c68cc30fc5de764ef686264a933a41112f748c7df0ff0dcec7afc325121591e63298ee432b2b519dcb749eb3ab3c7ced9d0b76f8bc13e924dbb0ea6d5f44025770edd1300",
+      "id": "grant-trailing-byte",
+      "kind": "grant"
+    },
+    {
+      "context": {
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "rpow_bits": 10
+      },
+      "expect": "bad_message",
+      "hex": "0104b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba00000000000002cfe5996851dcf13579233e89fbb23f4c76242e0255fd9f8c93eaef0aaa47e18c830f75f66c45cd9b5e2bbb873ac5834ce1af9fd32a689ea43a3ada60515a0a69",
+      "id": "prevoke-137-bytes",
+      "kind": "prevoke"
+    },
+    {
+      "context": {
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "rpow_bits": 10
+      },
+      "expect": "bad_message",
+      "hex": "0104b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba00000000000002cfe5996851dcf13579233e89fbb23f4c76242e0255fd9f8c93eaef0aaa47e18c830f75f66c45cd9b5e2bbb873ac5834ce1af9fd32a689ea43a3ada60515a0a69c700",
+      "id": "prevoke-139-bytes",
+      "kind": "prevoke"
+    },
+    {
+      "context": {
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "rpow_bits": 10
+      },
+      "expect": "pow_invalid",
+      "hex": "0104b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba00000000000002d0a70686bc8ddee9f48dc2d78b9196d6a2c5d0658eefa24455d38bfa1e80bc3ee126666bde653f4158c552353b91deb2288cddf29123fc6cee85ea3bef3d18dbab",
+      "id": "prevoke-pow-too-low",
+      "kind": "prevoke"
+    },
+    {
+      "context": {
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "rpow_bits": 10
+      },
+      "expect": "refused_auth",
+      "hex": "0104b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba00000000000002cfe5996851dcf13579233e89fbb23f4c76242e0255fd9f8c93eaef0aaa47e18c83f08a0992ba3264a2d44478c53a7cb31e0d4727833e78fa4ab8df6a71a258bb8a",
+      "id": "prevoke-high-s",
+      "kind": "prevoke"
+    },
+    {
+      "context": {
+        "aud_hash": "733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb",
+        "rpow_bits": 10
+      },
+      "expect": "bad_message",
+      "hex": "0204b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba00000000000002cfe5996851dcf13579233e89fbb23f4c76242e0255fd9f8c93eaef0aaa47e18c830f75f66c45cd9b5e2bbb873ac5834ce1af9fd32a689ea43a3ada60515a0a69c7",
+      "id": "prevoke-ver-2",
+      "kind": "prevoke"
+    }
+  ],
+  "notes": "All signatures are ECDSA P-256 / SHA-256, raw r||s, low-s, RFC 6979 deterministic. Hex everywhere. Private keys are test-only.",
+  "positive": {
+    "a1": {
+      "hex": "0101be0ba785e74704936027ff843f1aec1df22c7f8361f6eb1693d3aed68854f8bb000001a3185c5000",
+      "nonce": "be0ba785e74704936027ff843f1aec1df22c7f8361f6eb1693d3aed68854f8bb"
+    },
+    "a2_general": {
+      "hex": "02010444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f6aa2522a90749592e47f35e3b2fb971c43600b2d0a53c203d7ae1dfcf23c47f51000001a3185c4c18000001a3b2db1418a09c4da7ffa3f87c86d8c33c443d1068bb0c095a22c40d96ad388de9d38647a72623fb69d1c519fe6f4820115a38c6d4cd8136198b9519fce1b9719131e2892904b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba593cb44f28410831cb5b45f6c3e1f8a4a38317af5784fb4e4de3200aa92d10e73abddb38f2aa0bfc34626bc4967bc6c7a8186e97b2fb658d3763331ba4ca6557",
+      "len": 308,
+      "sha256_token": "c3c54e96f3d046a5f87c1c3f6cc5da4c1ffc89b6fd4d7f04e9c8ddbab145e7b9",
+      "sign_input_hex": "737072696e7461626c652f72656c61792f76312f61707000733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbbbe0ba785e74704936027ff843f1aec1df22c7f8361f6eb1693d3aed68854f8bbc3c54e96f3d046a5f87c1c3f6cc5da4c1ffc89b6fd4d7f04e9c8ddbab145e7b97855205e3f40852d5ff6cdbe8eece831343f961c1ef0d532af3031055ea91b82"
+    },
+    "a2_pairing": {
+      "hex": "02010444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f60000000000000000000000000000000000000000000000000000000000000000000001a3185c4c18000001a31860dff8cfbcf3e61c2e968aa3dec1086f55eb41d818f12ef71295be1d630e2ecfa8f25508ad0c33b1172aef91e273f2b839f8c4bca880ac9cc2f6f824ee23a9576a589d04b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfbadab6488e65528bd18a399a20635139bb979bb662ffe6e65567494eb9070f3d5635e44608471a58c8d8d101dcf776ed5e33603f4eaaa337ad9d3359f269ed3f79",
+      "len": 308,
+      "sha256_token": "1fa0fa87744ae9da402f501ca48b5eefd8095aa14dd37cae82e70c15b229da8a",
+      "sign_input_hex": "737072696e7461626c652f72656c61792f76312f61707000733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbbbe0ba785e74704936027ff843f1aec1df22c7f8361f6eb1693d3aed68854f8bb1fa0fa87744ae9da402f501ca48b5eefd8095aa14dd37cae82e70c15b229da8a7855205e3f40852d5ff6cdbe8eece831343f961c1ef0d532af3031055ea91b82"
+    },
+    "c1": {
+      "hex": "0101930c13409f53a0787916a460cbecaee1f68e082ca4abaad36aa2e552a04c9084000001a3185c50000c",
+      "nonce": "930c13409f53a0787916a460cbecaee1f68e082ca4abaad36aa2e552a04c9084",
+      "pow_bits": 12,
+      "relay_ms": 1800000000000
+    },
+    "c10": {
+      "hex": "0a42922f2d6e3b0671b86dd0cdb44d4566"
+    },
+    "c2": {
+      "hex": "02010444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f6fd7cc116292157f63ac916d275b98e24c4778cc6b9b88c949ab44d28e89e1dec7577d8a474b6ac1a131ba4ef61eb7d3a8d3cbc3e7ab585a4e555fe9a36f48a2500000000000011c7",
+      "pow_hash_hex": "00052f835609852fb2a6ded579e46505567a83b39d738564cd95316bd85c3b08",
+      "pow_nonce": 4551,
+      "sign_input_hex": "737072696e7461626c652f72656c61792f76312f72656700733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb930c13409f53a0787916a460cbecaee1f68e082ca4abaad36aa2e552a04c90840444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f6000001a3185c5000"
+    },
+    "c3": {
+      "hex": "0301000001a3185c500000278d000008",
+      "max_pipes": 8,
+      "max_token_ttl_s": 2592000
+    },
+    "c4_general": {
+      "hex": "0442922f2d6e3b0671b86dd0cdb44d4566391663b7c15cbd406cbd0c278759762491bb09853b231ae018d87f70cbefbb3aaa2522a90749592e47f35e3b2fb971c43600b2d0a53c203d7ae1dfcf23c47f51"
+    },
+    "c4_pairing": {
+      "hex": "0414e8570eb8d98b4cb0f8fdc7b551c172c568596b66d875d42a1d6cbd895207c51b8833187de3ce1e2465d12099e8726a0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "c5": {
+      "hex": "0542922f2d6e3b0671b86dd0cdb44d4566"
+    },
+    "c6": {
+      "hex": "06aa2522a90749592e47f35e3b2fb971c43600b2d0a53c203d7ae1dfcf23c47f51000001a3418f3000",
+      "until_ms": 1800691200000
+    },
+    "c7": {
+      "hex": "07020000"
+    },
+    "c8": {
+      "hex": "080001"
+    },
+    "c9": {
+      "hex": "09"
+    },
+    "claim_frame": {
+      "hex": "391663b7c15cbd406cbd0c278759762491bb09853b231ae018d87f70cbefbb3a0804596d0f809a7e8d69a2911ca9ef792b3cbad61b4d869bdfc8253d9ab473482ada536ac625291475d949c44c61234566cb77417b8caf3e4bef74b6d0e4f6a1",
+      "sign_input_hex": "737072696e7461626c652f72656c61792f76312f636c61696d00733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb42922f2d6e3b0671b86dd0cdb44d4566391663b7c15cbd406cbd0c278759762491bb09853b231ae018d87f70cbefbb3a"
+    },
+    "grant": {
+      "hex": "01010b733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb04b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba7855205e3f40852d5ff6cdbe8eece831343f961c1ef0d532af3031055ea91b826772616e742d303101002c707573682d746f6b656e2d303132333435363738396162636465662d66697865642d746573742d76616c7565000001a3185c4c18000001a33c68cc30fc5de764ef686264a933a41112f748c7df0ff0dcec7afc325121591e63298ee432b2b519dcb749eb3ab3c7ced9d0b76f8bc13e924dbb0ea6d5f44025770edd13",
+      "len": 267,
+      "push_token_len": 44
+    },
+    "prevoke": {
+      "hex": "0104b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba00000000000002cfe5996851dcf13579233e89fbb23f4c76242e0255fd9f8c93eaef0aaa47e18c830f75f66c45cd9b5e2bbb873ac5834ce1af9fd32a689ea43a3ada60515a0a69c7",
+      "key16": "aa2522a90749592e47f35e3b2fb971c4",
+      "len": 138,
+      "pow_nonce": 719,
+      "rpow_hash_hex": "000fa9f58f32ca92c7a7fd45f18c02c0ebea4557bcceb377d1735e8433249379"
+    },
+    "push_request": {
+      "hex": "0101010b733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb04b9fcf427582c1bfc7223c8afc8ec08bbe01d3d496296ff6492f5e6bb0ed4315ca8b7fac3d0f744a8095a01c65d5c498be09ae88fd6ba54c7edbe4ed239aebfba7855205e3f40852d5ff6cdbe8eece831343f961c1ef0d532af3031055ea91b826772616e742d303101002c707573682d746f6b656e2d303132333435363738396162636465662d66697865642d746573742d76616c7565000001a3185c4c18000001a33c68cc30fc5de764ef686264a933a41112f748c7df0ff0dcec7afc325121591e63298ee432b2b519dcb749eb3ab3c7ced9d0b76f8bc13e924dbb0ea6d5f44025770edd1301076167656e742d317265716e6f6e6365000001a3185c50000444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f6a13cbc70b50e944bd3b77aa9ed9f2f4975e47b3e2b80db2d65971d5ec4ee8e4445402a03a3bb957e765929f7b45419ed1361007de2fe92cadc741f0f586a92ec",
+      "len": 422
+    },
+    "token_general": {
+      "body_hash": "1a818861313dc78bb47ceb572dd7070f9210e28f260c0a0921b04dca3398ade3",
+      "hex": "010444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f6aa2522a90749592e47f35e3b2fb971c43600b2d0a53c203d7ae1dfcf23c47f51000001a3185c4c18000001a3b2db1418a09c4da7ffa3f87c86d8c33c443d1068bb0c095a22c40d96ad388de9d38647a72623fb69d1c519fe6f4820115a38c6d4cd8136198b9519fce1b9719131e28929",
+      "sha256": "c3c54e96f3d046a5f87c1c3f6cc5da4c1ffc89b6fd4d7f04e9c8ddbab145e7b9",
+      "sign_input_hex": "737072696e7461626c652f72656c61792f76312f746f6b656e00010444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f6aa2522a90749592e47f35e3b2fb971c43600b2d0a53c203d7ae1dfcf23c47f51000001a3185c4c18000001a3b2db14180000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "token_pairing": {
+      "body_hash": "574c0670c8bc14679ec918407b97eb62c05ccdf36238f89392ef45cda0a122ce",
+      "hex": "010444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f60000000000000000000000000000000000000000000000000000000000000000000001a3185c4c18000001a31860dff8cfbcf3e61c2e968aa3dec1086f55eb41d818f12ef71295be1d630e2ecfa8f25508ad0c33b1172aef91e273f2b839f8c4bca880ac9cc2f6f824ee23a9576a589d",
+      "sha256": "1fa0fa87744ae9da402f501ca48b5eefd8095aa14dd37cae82e70c15b229da8a",
+      "sign_input_hex": "737072696e7461626c652f72656c61792f76312f746f6b656e00010444ce78da60545cdb3d3d855d1f158fa295d88de2262605ba9b0cafde23b3787d93c2c09d8d3ce9308920fdcb21ec490e2e44dfe34b258493953b7c4c3a6b45f60000000000000000000000000000000000000000000000000000000000000000000001a3185c4c18000001a31860dff8733db93c5a38b650794422a480fab67f1dd8f6f40112c360f9814dfaec3bfcbb"
+    }
+  },
+  "scenarios": [
+    {
+      "id": "pairing-token-second-use-after-commit",
+      "steps": [
+        "A2 a2_pairing -> accept(reserve)",
+        "host C10 -> committed",
+        "A2 a2_pairing again -> refused_auth"
+      ]
+    },
+    {
+      "id": "pairing-token-two-concurrent-A2",
+      "steps": [
+        "A2 a2_pairing on socket 1 and socket 2 at the same time -> exactly one reserves, the other refused_auth"
+      ]
+    },
+    {
+      "id": "revoked-app-key-A2",
+      "steps": [
+        "host C6(app_key_hash=akh, until=now+1d)",
+        "A2 a2_general -> refused_auth"
+      ]
+    },
+    {
+      "id": "cap-already-used",
+      "steps": [
+        "host door claim -> pipe set up",
+        "second host door with same conn_id and cap -> cap_invalid / 404 before upgrade"
+      ]
+    },
+    {
+      "id": "A2-before-sync-complete",
+      "steps": [
+        "host registered, C9 not yet sent",
+        "A2 a2_general -> refused_host (looks identical to host offline)"
+      ]
+    },
+    {
+      "id": "sync-count-over-1024",
+      "steps": [
+        "C8 count=1025 -> close before reading entries (bad_message)"
+      ]
+    },
+    {
+      "id": "C10-late-or-duplicate-or-other-epoch",
+      "steps": [
+        "C10 for conn that is FREE -> ignored",
+        "C10 duplicate after COMMITTED -> idempotent",
+        "C10 from a control connection with older sync_epoch -> ignored"
+      ]
+    },
+    {
+      "id": "grant-of-revoked-app-key-push",
+      "steps": [
+        "POST prevoke (valid)",
+        "POST push with grant of that app key -> same 204, no provider call"
+      ]
+    },
+    {
+      "id": "text-frame",
+      "steps": [
+        "any text frame on any door -> close (text_frame)"
+      ]
+    },
+    {
+      "id": "message-65541-bytes",
+      "steps": [
+        "binary frame of 65541 bytes -> close (message_too_large)"
+      ]
+    },
+    {
+      "id": "first-message-FIRST_MSG_MAX-plus-1",
+      "steps": [
+        "first binary message 1025 bytes while waiting -> close (message_too_large)"
+      ]
+    },
+    {
+      "id": "restart-after-dup-push-within-120s",
+      "steps": [
+        "same (host_id, grant_id, req_nonce, kind) within 120 s -> delivered at most once more after a restart"
+      ]
+    }
+  ],
+  "spec": "v1.10",
+  "vector_set": "relay-v1",
+  "version": 1
+}
