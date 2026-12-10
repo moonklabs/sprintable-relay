@@ -473,3 +473,29 @@ async fn revocation_is_not_held_up_by_a_peer_that_stopped_reading() {
     }
     assert!(closed, "the pipe was held open by a blocked send");
 }
+
+#[tokio::test]
+async fn when_no_verification_slot_is_free_the_request_is_refused_not_queued() {
+    let (r, addr) = start(|c| c.verify_pool = 0).await;
+    let mut host = register(addr, "h1").await;
+    let mut app = app_connect(addr, &host, "a1").await;
+    let t = closes_within(&mut app.ws, Duration::from_secs(3)).await.expect("closes");
+    assert!(t >= Duration::from_millis(180) && t < Duration::from_millis(600), "same floor as every other refusal: {t:?}");
+    assert!(tokio::time::timeout(Duration::from_millis(300), host.ws.next()).await.is_err(), "no INCOMING was created");
+    assert_eq!(r.metrics.verify_pool_refused.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(r.metrics.a2_admitted.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn permits_come_back_after_each_verification() {
+    let (r, addr) = start(|c| c.verify_pool = 1).await;
+    let mut host = register(addr, "h1").await;
+    for i in 0..4 {
+        let mut app = app_connect(addr, &host, &format!("a{i}")).await;
+        let c4 = next_bin(&mut host.ws).await.unwrap_or_else(|| panic!("INCOMING {i}"));
+        let mut d = host_claim(addr, &host, &c4).await;
+        d.send(Message::binary(vec![i as u8])).await.unwrap();
+        assert_eq!(next_bin(&mut app.ws).await.unwrap(), vec![i as u8]);
+    }
+    assert_eq!(r.metrics.verify_pool_refused.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
