@@ -19,7 +19,7 @@ async fn main() {
     let authority = env("RELAY_AUTHORITY").unwrap_or_else(|| die("RELAY_AUTHORITY (e.g. wss://relay.example.org) is required".into()));
     let canonical = relay_proto::normalize_authority(&authority).unwrap_or_else(|e| die(format!("RELAY_AUTHORITY: {e:?}")));
     if canonical != authority { die(format!("RELAY_AUTHORITY must already be in canonical form: {canonical}")); }
-    let max_conns: usize = match env("RELAY_MAX_CONNS") { None => 20_000, Some(v) => v.parse().ok().filter(|n| *n > 0).unwrap_or_else(|| die("RELAY_MAX_CONNS must be a positive number".into())) };
+    let max_conns: usize = match env("RELAY_MAX_CONNS") { None => 20_000, Some(v) => v.parse().ok().filter(|n| (1..=tokio::sync::Semaphore::MAX_PERMITS).contains(n)).unwrap_or_else(|| die(format!("RELAY_MAX_CONNS must be a number from 1 to {}", tokio::sync::Semaphore::MAX_PERMITS))) };
     let acceptor = match (env("RELAY_TLS_CERT"), env("RELAY_TLS_KEY")) {
         (Some(c), Some(k)) => {
             let cert = std::fs::read(&c).unwrap_or_else(|e| die(format!("RELAY_TLS_CERT: {e}")));

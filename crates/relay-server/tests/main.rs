@@ -77,7 +77,7 @@ fn an_unreadable_env_value_is_not_taken_for_unset() {
 
 #[test]
 fn a_bad_connection_cap_stops_the_start() {
-    for v in ["0", "-1", "many"] {
+    for v in ["0", "-1", "many", "18446744073709551615", "2305843009213693952"] {
         let mut c = relay(); c.env("RELAY_AUTHORITY", "wss://relay.example").env("RELAY_MAX_CONNS", v);
         let (code, _) = run(c);
         assert_eq!(code, Some(2), "RELAY_MAX_CONNS={v}");
@@ -89,4 +89,43 @@ fn a_good_plain_configuration_starts_and_keeps_running() {
     let mut c = relay(); c.env("RELAY_AUTHORITY", "wss://relay.example");
     let (code, _) = run(c);
     assert_eq!(code, None, "a valid configuration must keep running");
+}
+
+struct Kill(std::process::Child);
+impl Drop for Kill { fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); } }
+
+#[tokio::test]
+async fn a_valid_tls_configuration_serves_tls_and_not_plain_text() {
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
+    use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+    let ck = rcgen::generate_simple_self_signed(vec!["relay.example".to_string()]).unwrap();
+    let cert = tmp("good-cert", ck.cert.pem().as_bytes());
+    let key = tmp("good-key", ck.key_pair.serialize_pem().as_bytes());
+    let port = { let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); l.local_addr().unwrap().port() };
+    let mut c = relay();
+    c.env("RELAY_LISTEN", format!("127.0.0.1:{port}")).env("RELAY_AUTHORITY", "wss://relay.example").env("RELAY_TLS_CERT", &cert).env("RELAY_TLS_KEY", &key);
+    let _child = Kill(c.spawn().unwrap());
+    let mut up = false;
+    for _ in 0..100 { if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() { up = true; break; } tokio::time::sleep(Duration::from_millis(50)).await; }
+    assert!(up, "the relay never started listening");
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from(ck.cert.der().to_vec())).unwrap();
+    #[allow(deprecated)]
+    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let cfg = ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth();
+    let conn = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut tls = conn.connect(ServerName::try_from("relay.example").unwrap(), tcp).await.expect("the configured certificate is served");
+    tls.write_all(b"GET /health HTTP/1.1\r\nHost: relay.example\r\n\r\n").await.unwrap();
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), tls.read_to_end(&mut out)).await;
+    assert!(String::from_utf8_lossy(&out).starts_with("HTTP/1.1 200"), "{}", String::from_utf8_lossy(&out));
+    // and plain text on the same port gets no answer
+    let mut plain = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    plain.write_all(b"GET /health HTTP/1.1\r\nHost: relay.example\r\n\r\n").await.unwrap();
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), plain.read_to_end(&mut out)).await;
+    assert!(!String::from_utf8_lossy(&out).contains("200"), "plain text was answered");
 }
