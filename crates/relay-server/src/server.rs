@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame, Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{handshake::derive_accept_key, Message};
 use tokio_tungstenite::WebSocketStream;
@@ -49,13 +49,16 @@ pub struct Config {
     pub tick: Duration,
     pub pipe_rate_bytes_per_s: u64,
     pub pipe_burst_bytes: u64,
+    /// concurrent signature verifications (spec §2 `VERIFY_POOL`); when none is free the request is refused
+    pub verify_pool: usize,
 }
 impl Config {
     pub fn new(aud: [u8; 32]) -> Config {
         Config { aud, max_token_ttl_s: 2_592_000, max_pipes: 8, pow_bits: 0, max_hosts: 100_000, first_msg_lens: vec![125, 51],
             head_wait: Duration::from_secs(5), c2_wait: Duration::from_secs(5), c8_wait: Duration::from_secs(5), a2_wait: Duration::from_secs(3),
             claim_wait: Duration::from_secs(5), refusal_delay: Duration::from_millis(300), half_open: Duration::from_secs(15),
-            idle: Duration::from_secs(60), max_pipe_life: Duration::from_secs(24 * 3600), preauth: PreLimits::default(), upgrades_per_min: 60, upgrade_table_keys: 200_000, tick: Duration::from_secs(1), pipe_rate_bytes_per_s: 2 * 1024 * 1024, pipe_burst_bytes: 8 * 1024 * 1024 }
+            idle: Duration::from_secs(60), max_pipe_life: Duration::from_secs(24 * 3600), preauth: PreLimits::default(), upgrades_per_min: 60, upgrade_table_keys: 200_000, tick: Duration::from_secs(1), pipe_rate_bytes_per_s: 2 * 1024 * 1024, pipe_burst_bytes: 8 * 1024 * 1024,
+            verify_pool: std::thread::available_parallelism().map_or(2, |n| n.get()) }
     }
 }
 
@@ -76,7 +79,7 @@ type ConnId = [u8; 16];
 #[derive(Default)]
 pub struct Metrics {
     pub control_open: AtomicU64, pub pipes_established: AtomicU64, pub a2_refused: AtomicU64, pub a2_admitted: AtomicU64,
-    pub claims_failed: AtomicU64, pub pipes_open: AtomicU64, pub preauth_refused: AtomicU64, pub upgrades_refused: AtomicU64, pub pipes_throttled: AtomicU64,
+    pub claims_failed: AtomicU64, pub pipes_open: AtomicU64, pub preauth_refused: AtomicU64, pub verify_pool_refused: AtomicU64, pub upgrades_refused: AtomicU64, pub pipes_throttled: AtomicU64,
     pub housekeeping_passes: AtomicU64,
 }
 
@@ -86,6 +89,7 @@ pub struct Relay {
     conns: Mutex<HashMap<ConnId, HostId>>,
     preauth: Mutex<Preauth>,
     upgrades: Mutex<WindowLimiter<[u8; 9]>>,
+    verify: Arc<Semaphore>,
     start: Instant,
     wall0_ms: u64,
     pub metrics: Metrics,
@@ -118,7 +122,7 @@ fn hex16(s: &str) -> Option<[u8; 16]> { let v = hex::decode(s).ok()?; v.try_into
 
 impl Relay {
     pub fn new(cfg: Config, wall_now_ms: u64) -> Arc<Relay> {
-        let r = Arc::new(Relay { preauth: Mutex::new(Preauth::new(cfg.preauth)), upgrades: Mutex::new(WindowLimiter::new(cfg.upgrades_per_min, 60_000, Caps::with_share(cfg.upgrade_table_keys, 5))), cfg, hosts: Mutex::new(HashMap::new()), conns: Mutex::new(HashMap::new()), start: Instant::now(), wall0_ms: wall_now_ms, metrics: Metrics::default(), housekeeping: std::sync::atomic::AtomicBool::new(false) });
+        let r = Arc::new(Relay { verify: Arc::new(Semaphore::new(cfg.verify_pool)), preauth: Mutex::new(Preauth::new(cfg.preauth)), upgrades: Mutex::new(WindowLimiter::new(cfg.upgrades_per_min, 60_000, Caps::with_share(cfg.upgrade_table_keys, 5))), cfg, hosts: Mutex::new(HashMap::new()), conns: Mutex::new(HashMap::new()), start: Instant::now(), wall0_ms: wall_now_ms, metrics: Metrics::default(), housekeeping: std::sync::atomic::AtomicBool::new(false) });
         r.ensure_housekeeping();
         r
     }
@@ -213,8 +217,8 @@ impl Relay {
     pub fn render_metrics(&self) -> String {
         let m = &self.metrics;
         let g = |a: &AtomicU64| a.load(Ordering::Relaxed);
-        format!("relay_hosts {}\nrelay_pipes_open {}\nrelay_pipes_established_total {}\nrelay_a2_admitted_total {}\nrelay_a2_refused_total {}\nrelay_claims_failed_total {}\nrelay_preauth_refused_total {}\nrelay_upgrades_refused_total {}\nrelay_pipes_throttled_total {}\n",
-            self.host_count(), g(&m.pipes_open), g(&m.pipes_established), g(&m.a2_admitted), g(&m.a2_refused), g(&m.claims_failed), g(&m.preauth_refused), g(&m.upgrades_refused), g(&m.pipes_throttled))
+        format!("relay_hosts {}\nrelay_pipes_open {}\nrelay_pipes_established_total {}\nrelay_a2_admitted_total {}\nrelay_a2_refused_total {}\nrelay_claims_failed_total {}\nrelay_preauth_refused_total {}\nrelay_upgrades_refused_total {}\nrelay_pipes_throttled_total {}\nrelay_verify_pool_refused_total {}\n",
+            self.host_count(), g(&m.pipes_open), g(&m.pipes_established), g(&m.a2_admitted), g(&m.a2_refused), g(&m.claims_failed), g(&m.preauth_refused), g(&m.upgrades_refused), g(&m.pipes_throttled), g(&m.verify_pool_refused))
     }
 
     // ---- host control door ---------------------------------------------------------------------------
@@ -298,7 +302,7 @@ impl Relay {
         if ws.send(Message::binary(p::a1(&nonce, self.now_ms()))).await.is_err() { return; }
         let a2 = match tokio::time::timeout(self.cfg.a2_wait, ws.next()).await { Ok(Some(Ok(Message::Binary(b)))) => b, _ => { close_normal(&mut ws).await; return; } };
         let t_recv = tokio::time::Instant::now();
-        let granted = self.admit_a2(&a2, &nonce, &host_id, ip);
+        let granted = match self.verify_a2_pooled(&a2, nonce, host_id).await { Ok((akh, parsed)) => self.admit_a2(akh, parsed, &host_id, ip), Err(()) => Err(()) };
         if granted.is_ok() { guard.release(); }
         let (g, host, close_rx, hand_rx) = match granted {
             Ok(x) => x,
@@ -337,11 +341,22 @@ impl Relay {
     }
 
     #[allow(clippy::type_complexity)]
-    fn admit_a2(&self, a2b: &[u8], nonce: &[u8; 32], host_id: &HostId, ip: IpAddr)
+    /// Signature checks run on the blocking pool behind a bounded number of permits; when none is free the request is
+    /// refused (never queued) so a flood cannot build a verification backlog (spec §3).
+    async fn verify_a2_pooled(&self, a2b: &[u8], nonce: [u8; 32], host_id: HostId) -> Result<([u8; 32], p::A2), ()> {
+        let Ok(permit) = self.verify.clone().try_acquire_owned() else { self.metrics.verify_pool_refused.fetch_add(1, Ordering::Relaxed); return Err(()); };
+        let (aud, ttl, now) = (self.cfg.aud, self.cfg.max_token_ttl_s, self.now_ms());
+        let a2b = a2b.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let r = p::verify_a2(&a2b, p::VER, &nonce, &aud, &host_id, now, ttl).map_err(|_| ()).and_then(|akh| p::parse_a2(&a2b).map(|m| (akh, m)).map_err(|_| ()));
+            drop(permit); r
+        }).await.map_err(|_| ())?
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn admit_a2(&self, akh: [u8; 32], m: p::A2, host_id: &HostId, ip: IpAddr)
         -> Result<(GrantedConn, Arc<Mutex<HostInner>>, watch::Receiver<bool>, oneshot::Receiver<Ws>), ()> {
         let now = self.now_ms();
-        let akh = p::verify_a2(a2b, p::VER, nonce, &self.cfg.aud, host_id, now, self.cfg.max_token_ttl_s).map_err(|_| ())?;
-        let m = p::parse_a2(a2b).map_err(|_| ())?;
         let host = self.hosts.lock().unwrap().get(host_id).cloned().ok_or(())?;
         let mut g = host.lock().unwrap();
         let req = AdmitReq { now_ms: now, mono_ms: self.mono_ms(), token_app_key_hash: m.token.app_key_hash, app_key_hash: akh,
@@ -370,7 +385,16 @@ impl Relay {
         let frame = match tokio::time::timeout(self.cfg.claim_wait, ws.next()).await { Ok(Some(Ok(Message::Binary(b)))) => b, _ => { self.metrics.claims_failed.fetch_add(1, Ordering::Relaxed); close_normal(&mut ws).await; return; } };
         let t_recv = tokio::time::Instant::now().max(t0);
         let (pub_h, cap) = { let g = host.lock().unwrap(); (g.control.pub_h(), g.entry.expected_cap(&conn_id)) };
-        let ok = match (pub_h, cap) { (Some(k), Some(cap)) => p::verify_claim(&frame, &k, &self.cfg.aud, &conn_id, &cap).is_ok(), _ => false };
+        let ok = match (pub_h, cap) {
+            (Some(k), Some(cap)) => match self.verify.clone().try_acquire_owned() {
+                Ok(permit) => {
+                    let (aud, frame) = (self.cfg.aud, frame.to_vec());
+                    tokio::task::spawn_blocking(move || { let r = p::verify_claim(&frame, &k, &aud, &conn_id, &cap).is_ok(); drop(permit); r }).await.unwrap_or(false)
+                }
+                Err(_) => { self.metrics.verify_pool_refused.fetch_add(1, Ordering::Relaxed); false }
+            },
+            _ => false,
+        };
         let handoff = if ok {
             let mut g = host.lock().unwrap();
             let inner = &mut *g;
