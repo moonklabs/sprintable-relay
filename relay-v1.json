@@ -968,7 +968,7 @@
       ]
     }
   ],
-  "spec": "v1.10",
+  "spec": "v1.11+ (wire format unchanged since v1.11)",
   "vector_set": "relay-v1",
   "version": 1
 }

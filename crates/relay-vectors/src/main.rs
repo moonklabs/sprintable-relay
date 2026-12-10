@@ -228,7 +228,7 @@ fn main() {
     ]);
 
     let out = json!({
-        "vector_set": "relay-v1", "spec": "v1.10", "version": 1,
+        "vector_set": "relay-v1", "spec": "v1.11+ (wire format unchanged since v1.11)", "version": 1,
         "notes": "All signatures are ECDSA P-256 / SHA-256, raw r||s, low-s, RFC 6979 deterministic. Hex everywhere. Private keys are test-only.",
         "fixed": { "now_ms": NOW, "relay_ms": relay_ms, "authority": auth, "aud_hash": h(&aud), "other_aud_hash": h(&other_aud), "ver": VER,
             "max_token_ttl_s": MAX_TTL_S, "pow_bits": POW_BITS, "rpow_bits": RPOW_BITS,
