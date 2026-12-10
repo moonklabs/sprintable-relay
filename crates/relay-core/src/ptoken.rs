@@ -65,7 +65,9 @@ impl PairingTable {
 
     /// A2 passed every check: try to take the token. `token_end` / `offer_end` are monotonic deadlines.
     pub fn reserve(&mut self, r: [u8; 32], now: u64, token_end: u64, offer_end: u64, ip: IpPrefix) -> Result<Lease, Deny> {
-        self.tick(now);
+        // only entry leases (Reserved) lapse on their own here; an Active lease frees only through `tick`, which the
+        // host calls after it has closed the pipe that holds it (a token must never be usable while its old pipe is open)
+        self.expire_reserved(now);
         if now >= token_end { return Err(Deny::Expired); }
         if !self.map.contains_key(&r) {
             if self.map.len() >= TABLE_MAX { return Err(Deny::TableFull); }
@@ -99,7 +101,7 @@ impl PairingTable {
 
     /// The host data door claimed with a valid `cap` / `sigC`: the pipe stands, the lease extends to the offer end.
     pub fn pipe_established(&mut self, l: &Lease, now: u64) -> bool {
-        self.tick(now);
+        self.expire_reserved(now);
         match self.live(l) {
             Some(e) if e.state == State::Reserved => { e.state = State::Active; e.until = e.offer_end.min(now + OFFER_TTL_MS); true }
             _ => false,
@@ -125,6 +127,13 @@ impl PairingTable {
     /// holds each one *before* calling `tick`, so a token never becomes usable again while its old pipe is still open.
     pub fn overdue_active(&self, now: u64) -> Vec<Lease> {
         self.map.iter().filter(|(_, e)| e.state == State::Active && now >= e.until).map(|(r, e)| Lease { token_ref: *r, serial: e.serial }).collect()
+    }
+
+    /// Reserved leases past their 15 s window go back to FREE (no pipe exists yet, so nothing needs closing); entries whose
+    /// token ended are dropped unless a lease is still running.
+    fn expire_reserved(&mut self, now: u64) {
+        for e in self.map.values_mut() { if e.state == State::Reserved && now >= e.until { e.state = State::Free; } }
+        self.map.retain(|_, e| now < e.token_end || matches!(e.state, State::Reserved | State::Active));
     }
 
     /// Timers: Reserved past 15 s → FREE (not counted); Active past its deadline → FREE (one failed attempt);
