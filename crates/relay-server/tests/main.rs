@@ -103,13 +103,25 @@ async fn a_valid_tls_configuration_serves_tls_and_not_plain_text() {
     let ck = rcgen::generate_simple_self_signed(vec!["relay.example".to_string()]).unwrap();
     let cert = tmp("good-cert", ck.cert.pem().as_bytes());
     let key = tmp("good-key", ck.key_pair.serialize_pem().as_bytes());
-    let port = { let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); l.local_addr().unwrap().port() };
+    // the relay binds port 0 itself and says which port it got: nothing is probed first, so no other process can take it
     let mut c = relay();
-    c.env("RELAY_LISTEN", format!("127.0.0.1:{port}")).env("RELAY_AUTHORITY", "wss://relay.example").env("RELAY_TLS_CERT", &cert).env("RELAY_TLS_KEY", &key);
-    let _child = Kill(c.spawn().unwrap());
-    let mut up = false;
-    for _ in 0..100 { if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() { up = true; break; } tokio::time::sleep(Duration::from_millis(50)).await; }
-    assert!(up, "the relay never started listening");
+    c.env("RELAY_AUTHORITY", "wss://relay.example").env("RELAY_TLS_CERT", &cert).env("RELAY_TLS_KEY", &key);
+    let mut child = Kill(c.spawn().unwrap());
+    let port = {
+        use std::io::BufRead;
+        let stderr = child.0.stderr.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || { for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) { if tx.send(line).is_err() { break; } } });
+        let mut port = None;
+        // a line that is not the listening line (or none at all) fails the test with what the relay said
+        let mut said = Vec::new();
+        while let Ok(line) = rx.recv_timeout(Duration::from_secs(20)) {
+            if let Some(rest) = line.split(" listening on ").nth(1) { port = rest.split(' ').next().and_then(|a| a.rsplit(':').next()).and_then(|p| p.parse::<u16>().ok()); break; }
+            said.push(line);
+        }
+        port.unwrap_or_else(|| panic!("the relay never said where it listens; it said: {said:?}"))
+    };
+    assert_ne!(port, 0, "the relay printed the configured port 0, not the bound one");
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(ck.cert.der().to_vec())).unwrap();
     #[allow(deprecated)]
