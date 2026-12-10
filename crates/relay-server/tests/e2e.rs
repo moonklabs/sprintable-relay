@@ -53,6 +53,19 @@ async fn closes_within(ws: &mut Cli, within: Duration) -> Option<Duration> {
     }
 }
 
+/// Like `closes_within`, but only a proper close counts: a close frame with code 1000 and an empty reason.
+/// EOF, a read error, or any other close is not the uniform refusal.
+async fn closes_normal_within(ws: &mut Cli, within: Duration) -> Option<Duration> {
+    let t = Instant::now();
+    loop {
+        match tokio::time::timeout(within.saturating_sub(t.elapsed()), ws.next()).await {
+            Ok(Some(Ok(Message::Close(Some(f))))) => return (u16::from(f.code) == 1000 && f.reason.is_empty()).then(|| t.elapsed()),
+            Ok(Some(Ok(Message::Close(None)))) | Ok(None) | Ok(Some(Err(_))) | Err(_) => return None,
+            Ok(Some(Ok(_))) => continue,
+        }
+    }
+}
+
 struct HostCtl { ws: Cli, sk: SigningKey, relay_ms: u64 }
 async fn register(addr: SocketAddr, tag: &str) -> HostCtl {
     let sk = key(tag);
@@ -479,7 +492,7 @@ async fn when_no_verification_slot_is_free_the_request_is_refused_not_queued() {
     let (r, addr) = start(|c| c.verify_pool = 0).await;
     let mut host = register(addr, "h1").await;
     let mut app = app_connect(addr, &host, "a1").await;
-    let t = closes_within(&mut app.ws, Duration::from_secs(3)).await.expect("closes");
+    let t = closes_normal_within(&mut app.ws, Duration::from_secs(3)).await.expect("closes with code 1000 and no reason");
     assert!(t >= Duration::from_millis(180) && t < Duration::from_millis(600), "same floor as every other refusal: {t:?}");
     assert!(tokio::time::timeout(Duration::from_millis(300), host.ws.next()).await.is_err(), "no INCOMING was created");
     assert_eq!(r.metrics.verify_pool_refused.load(std::sync::atomic::Ordering::Relaxed), 1);
@@ -498,4 +511,22 @@ async fn permits_come_back_after_each_verification() {
         assert_eq!(next_bin(&mut app.ws).await.unwrap(), vec![i as u8]);
     }
     assert_eq!(r.metrics.verify_pool_refused.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn a_host_claim_is_refused_when_no_verification_slot_is_free() {
+    let (r, addr) = start(|c| c.verify_pool = 1).await;
+    let mut host = register(addr, "h1").await;
+    let mut app = app_connect(addr, &host, "a1").await; // takes the permit for its A2 and gives it back
+    let c4 = next_bin(&mut host.ws).await.expect("INCOMING");
+    let held = r.verify.clone().try_acquire_owned().expect("the permit is free again"); // now the pool is full
+    let mut data = host_claim(addr, &host, &c4).await;
+    let t = closes_normal_within(&mut data, Duration::from_secs(3)).await.expect("the claim is refused with the uniform close");
+    assert!(t >= Duration::from_millis(180), "refused at the floor, not faster: {t:?}");
+    assert_eq!(r.metrics.verify_pool_refused.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(r.metrics.pipes_established.load(std::sync::atomic::Ordering::Relaxed), 0, "no pipe from a refused claim");
+    drop(held);
+    // and the app side never got a pipe either
+    app.ws.send(Message::binary(vec![7u8; 125])).await.ok();
+    assert!(closes_within(&mut app.ws, Duration::from_secs(3)).await.is_some());
 }

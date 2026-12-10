@@ -89,7 +89,9 @@ pub struct Relay {
     conns: Mutex<HashMap<ConnId, HostId>>,
     preauth: Mutex<Preauth>,
     upgrades: Mutex<WindowLimiter<[u8; 9]>>,
-    verify: Arc<Semaphore>,
+    /// verification permits; public only so tests can hold them to saturate the pool deterministically
+    #[doc(hidden)]
+    pub verify: Arc<Semaphore>,
     start: Instant,
     wall0_ms: u64,
     pub metrics: Metrics,
