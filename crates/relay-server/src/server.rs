@@ -165,9 +165,16 @@ impl Relay {
     pub fn host_count(&self) -> usize { self.hosts.lock().unwrap().len() }
 
     /// Serve one accepted TCP (or TLS) stream.
-    pub async fn handle(self: Arc<Self>, mut io: Box<dyn Io>, ip: IpAddr) {
+    pub async fn handle(self: Arc<Self>, io: Box<dyn Io>, ip: IpAddr) {
+        let budget = self.cfg.head_wait;
+        self.handle_within(io, ip, budget).await
+    }
+
+    /// Like `handle`, with the request-head budget given by the caller (a TLS front passes what is left of its one
+    /// deadline after the handshake).
+    pub async fn handle_within(self: Arc<Self>, mut io: Box<dyn Io>, ip: IpAddr, head_budget: Duration) {
         self.ensure_housekeeping();
-        let head = match http::read_head(&mut io, self.cfg.head_wait).await { Ok(h) => h, Err(_) => { let _ = io.write_all(http::NOT_FOUND).await; return; } };
+        let head = match http::read_head(&mut io, head_budget).await { Ok(h) => h, Err(_) => { let _ = io.write_all(http::NOT_FOUND).await; return; } };
         self.route(io, head, ip).await;
     }
 
