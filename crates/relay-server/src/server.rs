@@ -4,6 +4,7 @@ use relay_core::control::{Admit, CloseKind, ControlSession, Ctx, Event, Policy};
 use relay_core::host::{AdmitReq, HostEntry, Refuse};
 use relay_core::preauth::{Kind as PreKind, Limits as PreLimits, Preauth, Ticket};
 use relay_core::ptoken::ip_prefix;
+use relay_core::rate::{TokenBucket, WindowLimiter};
 use relay_proto as p;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -41,13 +42,16 @@ pub struct Config {
     pub idle: Duration,
     pub max_pipe_life: Duration,
     pub preauth: PreLimits,
+    pub upgrades_per_min: usize,
+    pub pipe_rate_bytes_per_s: u64,
+    pub pipe_burst_bytes: u64,
 }
 impl Config {
     pub fn new(aud: [u8; 32]) -> Config {
         Config { aud, max_token_ttl_s: 2_592_000, max_pipes: 8, pow_bits: 0, max_hosts: 100_000, first_msg_lens: vec![125, 51],
             head_wait: Duration::from_secs(5), c2_wait: Duration::from_secs(5), c8_wait: Duration::from_secs(5), a2_wait: Duration::from_secs(3),
             claim_wait: Duration::from_secs(5), refusal_delay: Duration::from_millis(300), half_open: Duration::from_secs(15),
-            idle: Duration::from_secs(60), max_pipe_life: Duration::from_secs(24 * 3600), preauth: PreLimits::default() }
+            idle: Duration::from_secs(60), max_pipe_life: Duration::from_secs(24 * 3600), preauth: PreLimits::default(), upgrades_per_min: 60, pipe_rate_bytes_per_s: 2 * 1024 * 1024, pipe_burst_bytes: 8 * 1024 * 1024 }
     }
 }
 
@@ -68,7 +72,7 @@ type ConnId = [u8; 16];
 #[derive(Default)]
 pub struct Metrics {
     pub control_open: AtomicU64, pub pipes_established: AtomicU64, pub a2_refused: AtomicU64, pub a2_admitted: AtomicU64,
-    pub claims_failed: AtomicU64, pub pipes_open: AtomicU64, pub preauth_refused: AtomicU64,
+    pub claims_failed: AtomicU64, pub pipes_open: AtomicU64, pub preauth_refused: AtomicU64, pub upgrades_refused: AtomicU64, pub pipes_throttled: AtomicU64,
 }
 
 pub struct Relay {
@@ -76,6 +80,7 @@ pub struct Relay {
     hosts: Mutex<HashMap<HostId, Arc<Mutex<HostInner>>>>,
     conns: Mutex<HashMap<ConnId, HostId>>,
     preauth: Mutex<Preauth>,
+    upgrades: Mutex<WindowLimiter<[u8; 9]>>,
     start: Instant,
     wall0_ms: u64,
     pub metrics: Metrics,
@@ -103,7 +108,7 @@ fn hex16(s: &str) -> Option<[u8; 16]> { let v = hex::decode(s).ok()?; v.try_into
 
 impl Relay {
     pub fn new(cfg: Config, wall_now_ms: u64) -> Arc<Relay> {
-        Arc::new(Relay { preauth: Mutex::new(Preauth::new(cfg.preauth)), cfg, hosts: Mutex::new(HashMap::new()), conns: Mutex::new(HashMap::new()), start: Instant::now(), wall0_ms: wall_now_ms, metrics: Metrics::default() })
+        Arc::new(Relay { preauth: Mutex::new(Preauth::new(cfg.preauth)), upgrades: Mutex::new(WindowLimiter::new(cfg.upgrades_per_min, 60_000, 1_000_000)), cfg, hosts: Mutex::new(HashMap::new()), conns: Mutex::new(HashMap::new()), start: Instant::now(), wall0_ms: wall_now_ms, metrics: Metrics::default() })
     }
     /// stand-in for `safe_now`: wall time at start plus monotonic elapsed (the durable revocation clock replaces this).
     pub fn now_ms(&self) -> u64 { self.wall0_ms + self.start.elapsed().as_millis() as u64 }
@@ -137,6 +142,9 @@ impl Relay {
             let cid = hex16(path.strip_prefix("/r/v1/h/").unwrap()).unwrap();
             match self.lookup_waiting(&cid) { Some(h) => Some((cid, h)), None => { let _ = io.write_all(http::NOT_FOUND).await; return; } }
         } else { None };
+        // per-IP upgrades per minute (IPv4 exact, IPv6 by /64)
+        let ukey = { let mut k = [0u8; 9]; match ip { IpAddr::V4(a) => { k[0] = 4; k[1..5].copy_from_slice(&a.octets()); } IpAddr::V6(a) => { k[0] = 6; k[1..9].copy_from_slice(&a.octets()[..8]); } } k };
+        if !self.upgrades.lock().unwrap().allow(&ukey, self.mono_ms()) { self.metrics.upgrades_refused.fetch_add(1, Ordering::Relaxed); let _ = io.write_all(http::NOT_FOUND).await; return; }
         let pk = match kind { 0 => PreKind::C2, 1 => PreKind::A2, _ => PreKind::HostDoor };
         let ticket = self.preauth.lock().unwrap().enter(pk, ip);
         let Ok(ticket) = ticket else { self.metrics.preauth_refused.fetch_add(1, Ordering::Relaxed); let _ = io.write_all(http::NOT_FOUND).await; return; };
@@ -161,8 +169,8 @@ impl Relay {
     pub fn render_metrics(&self) -> String {
         let m = &self.metrics;
         let g = |a: &AtomicU64| a.load(Ordering::Relaxed);
-        format!("relay_hosts {}\nrelay_pipes_open {}\nrelay_pipes_established_total {}\nrelay_a2_admitted_total {}\nrelay_a2_refused_total {}\nrelay_claims_failed_total {}\nrelay_preauth_refused_total {}\n",
-            self.host_count(), g(&m.pipes_open), g(&m.pipes_established), g(&m.a2_admitted), g(&m.a2_refused), g(&m.claims_failed), g(&m.preauth_refused))
+        format!("relay_hosts {}\nrelay_pipes_open {}\nrelay_pipes_established_total {}\nrelay_a2_admitted_total {}\nrelay_a2_refused_total {}\nrelay_claims_failed_total {}\nrelay_preauth_refused_total {}\nrelay_upgrades_refused_total {}\nrelay_pipes_throttled_total {}\n",
+            self.host_count(), g(&m.pipes_open), g(&m.pipes_established), g(&m.a2_admitted), g(&m.a2_refused), g(&m.claims_failed), g(&m.preauth_refused), g(&m.upgrades_refused), g(&m.pipes_throttled))
     }
 
     // ---- host control door ---------------------------------------------------------------------------
@@ -332,21 +340,24 @@ impl Relay {
         let life = tokio::time::sleep(self.cfg.max_pipe_life);
         tokio::pin!(life);
         let idle = self.cfg.idle;
+        let (rate, burst) = (self.cfg.pipe_rate_bytes_per_s, self.cfg.pipe_burst_bytes);
+        let mut up = TokenBucket::new(rate, burst, self.mono_ms());
+        let mut down = TokenBucket::new(rate, burst, self.mono_ms());
         loop {
             let deadline = tokio::time::Instant::now() + idle.saturating_sub(Duration::from_millis(self.mono_ms().saturating_sub(last.load(Ordering::Relaxed))));
             tokio::select! {
                 _ = close_rx.changed() => return,
                 _ = &mut life => return,
                 _ = tokio::time::sleep_until(deadline) => { if self.mono_ms().saturating_sub(last.load(Ordering::Relaxed)) >= idle.as_millis() as u64 { return; } }
-                m = a.next() => if !Self::forward(m, a, h, &last, self).await { return },
-                m = h.next() => if !Self::forward(m, h, a, &last, self).await { return },
+                m = a.next() => if !Self::forward(m, a, h, &last, self, &mut up).await { return },
+                m = h.next() => if !Self::forward(m, h, a, &last, self, &mut down).await { return },
             }
         }
     }
 
-    async fn forward(m: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>, from: &mut Ws, to: &mut Ws, last: &AtomicU64, me: &Relay) -> bool {
+    async fn forward(m: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>, from: &mut Ws, to: &mut Ws, last: &AtomicU64, me: &Relay, bucket: &mut TokenBucket) -> bool {
         match m {
-            Some(Ok(Message::Binary(b))) => { last.store(me.mono_ms(), Ordering::Relaxed); tokio::time::timeout(me.cfg.idle, to.send(Message::Binary(b))).await.map_or(false, |r| r.is_ok()) }
+            Some(Ok(Message::Binary(b))) => { if !bucket.take(me.mono_ms(), b.len() as u64) { me.metrics.pipes_throttled.fetch_add(1, Ordering::Relaxed); return false; } last.store(me.mono_ms(), Ordering::Relaxed); tokio::time::timeout(me.cfg.idle, to.send(Message::Binary(b))).await.map_or(false, |r| r.is_ok()) }
             Some(Ok(Message::Ping(_))) => { let _ = from.flush().await; true }
             Some(Ok(Message::Pong(_))) => true,
             _ => false,
