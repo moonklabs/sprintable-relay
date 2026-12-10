@@ -232,3 +232,11 @@ fn draining_an_event_the_key_already_trimmed_never_removes_a_newer_one() {
     assert!(w.allow(&1, 0, 0, 1_503));
     assert!(!w.allow(&1, 0, 0, 1_504), "the event at 1500 is still counted: 1500 and 1503 are two events");
 }
+
+#[test]
+fn share_arithmetic_cannot_overflow() {
+    let c = Caps::with_share(usize::MAX / 5 + 1, 5);
+    assert_eq!(c.per_group2 as u128, (usize::MAX as u128 / 5 + 1) * 5 / 100);
+    assert_eq!(Caps::with_share(1_000, 500).per_group2, 1_000, "a share above 100 % is clamped to the whole table");
+    assert_eq!(Caps::with_share(10, 0).per_group2, 1, "never zero");
+}

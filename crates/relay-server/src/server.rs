@@ -353,7 +353,8 @@ impl Relay {
         let handoff = if ok {
             let mut g = host.lock().unwrap();
             let inner = &mut *g;
-            if inner.entry.pipe_established(&conn_id, self.mono_ms()) { inner.slots.get_mut(&conn_id).and_then(|s| s.handoff.take()) } else { None }
+            if inner.entry.pipe_established(&conn_id, self.mono_ms()) { inner.slots.get_mut(&conn_id).and_then(|s| s.handoff.take()) }
+            else { if let Some(sl) = inner.slots.get(&conn_id) { let _ = sl.close.send(true); } None }
         } else { None };
         if handoff.is_some() { guard.release(); }
         match handoff {
@@ -374,23 +375,37 @@ impl Relay {
         // the stored first message counts against the upstream bucket like every other message
         if let Some(f) = first {
             if !up.take(self.mono_ms(), f.len() as u64) { self.metrics.pipes_throttled.fetch_add(1, Ordering::Relaxed); return; }
-            if h.send(Message::binary(f)).await.is_err() { return; }
+            if !Self::send_or_closed(h, Message::binary(f), close_rx, self.cfg.idle).await { return; }
         }
         loop {
             let deadline = tokio::time::Instant::now() + idle.saturating_sub(Duration::from_millis(self.mono_ms().saturating_sub(last.load(Ordering::Relaxed))));
             tokio::select! {
-                _ = close_rx.changed() => return,
+                _ = Self::wait_closed(close_rx) => return,
                 _ = &mut life => return,
                 _ = tokio::time::sleep_until(deadline) => { if self.mono_ms().saturating_sub(last.load(Ordering::Relaxed)) >= idle.as_millis() as u64 { return; } }
-                m = a.next() => if !Self::forward(m, a, h, &last, self, &mut up).await { return },
-                m = h.next() => if !Self::forward(m, h, a, &last, self, &mut down).await { return },
+                m = a.next() => if !Self::forward(m, a, h, &last, self, &mut up, close_rx).await { return },
+                m = h.next() => if !Self::forward(m, h, a, &last, self, &mut down, close_rx).await { return },
             }
         }
     }
 
-    async fn forward(m: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>, from: &mut Ws, to: &mut Ws, last: &AtomicU64, me: &Relay, bucket: &mut TokenBucket) -> bool {
+    /// Resolves once the slot's close signal has been raised (also if it was raised before the call).
+    async fn wait_closed(rx: &mut watch::Receiver<bool>) {
+        loop { if *rx.borrow_and_update() { return; } if rx.changed().await.is_err() { return; } }
+    }
+
+    /// Sends one message; gives up (false) when the peer does not take it within `limit`, or as soon as the slot is
+    /// told to close, so revocation and token end are not held up by a peer that stopped reading.
+    async fn send_or_closed(to: &mut Ws, m: Message, rx: &mut watch::Receiver<bool>, limit: Duration) -> bool {
+        tokio::select! {
+            r = tokio::time::timeout(limit, to.send(m)) => r.map_or(false, |r| r.is_ok()),
+            _ = Self::wait_closed(rx) => false,
+        }
+    }
+
+    async fn forward(m: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>, from: &mut Ws, to: &mut Ws, last: &AtomicU64, me: &Relay, bucket: &mut TokenBucket, close_rx: &mut watch::Receiver<bool>) -> bool {
         match m {
-            Some(Ok(Message::Binary(b))) => { if !bucket.take(me.mono_ms(), b.len() as u64) { me.metrics.pipes_throttled.fetch_add(1, Ordering::Relaxed); return false; } last.store(me.mono_ms(), Ordering::Relaxed); tokio::time::timeout(me.cfg.idle, to.send(Message::Binary(b))).await.map_or(false, |r| r.is_ok()) }
+            Some(Ok(Message::Binary(b))) => { if !bucket.take(me.mono_ms(), b.len() as u64) { me.metrics.pipes_throttled.fetch_add(1, Ordering::Relaxed); return false; } last.store(me.mono_ms(), Ordering::Relaxed); Self::send_or_closed(to, Message::Binary(b), close_rx, me.cfg.idle).await }
             Some(Ok(Message::Ping(_))) => { let _ = from.flush().await; true }
             Some(Ok(Message::Pong(_))) => true,
             _ => false,

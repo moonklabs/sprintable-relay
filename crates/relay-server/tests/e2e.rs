@@ -424,3 +424,52 @@ async fn a_pipe_closes_when_its_token_ends() {
     assert!(t < Duration::from_millis(1500), "{t:?}");
     assert!(closes_within(&mut data, Duration::from_secs(2)).await.is_some());
 }
+
+#[tokio::test]
+async fn a_claim_that_arrives_after_the_token_ended_does_not_make_a_pipe() {
+    // housekeeping effectively off (tick 10 s) and half-open long: only the claim-time check can refuse this
+    let (r, addr) = start(|c| { c.tick = Duration::from_secs(10); c.half_open = Duration::from_secs(10); }).await;
+    let mut host = register(addr, "h1").await;
+    let sk_app = key("a1"); let pub_a = p::pub_raw(&sk_app); let akh = p::app_key_hash(&pub_a);
+    let aud = p::aud_hash(AUTH); let host_id = p::host_id(&p::pub_raw(&host.sk));
+    let mut ws = connect(addr, &format!("/r/v1/a/{}", hex::encode(host_id))).await.unwrap();
+    let a1 = next_bin(&mut ws).await.unwrap();
+    let nonce: [u8; 32] = a1[2..34].try_into().unwrap(); let now = u64::from_be_bytes(a1[34..42].try_into().unwrap());
+    let tok = p::make_token(&host.sk, &akh, now - 3_600_000, now + 300, &aud).encode();
+    let sig = p::sign_low_s(&sk_app, &p::app_sign_input(&aud, &nonce, &tok, &host_id));
+    ws.send(Message::binary(p::a2(&tok, &pub_a, &sig))).await.unwrap();
+    let c4 = next_bin(&mut host.ws).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await; // the token has ended, nobody has cleaned up yet
+    let mut data = host_claim(addr, &host, &c4).await;
+    assert!(closes_within(&mut data, Duration::from_secs(2)).await.is_some(), "host side refused");
+    assert!(closes_within(&mut ws, Duration::from_secs(2)).await.is_some(), "app side closed with it");
+    assert_eq!(r.metrics.pipes_established.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn revocation_is_not_held_up_by_a_peer_that_stopped_reading() {
+    let (_r, addr) = start(|c| { c.idle = Duration::from_secs(60); c.pipe_burst_bytes = 1 << 30; c.pipe_rate_bytes_per_s = 1 << 30; }).await;
+    let mut host = register(addr, "h1").await;
+    let mut app = app_connect(addr, &host, "a1").await;
+    let c4 = next_bin(&mut host.ws).await.unwrap();
+    app.ws.send(Message::binary(vec![7u8; 125])).await.unwrap(); // a valid first message, so what follows is plain pipe traffic
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut data = host_claim(addr, &host, &c4).await;
+    assert_eq!(next_bin(&mut data).await.unwrap().len(), 125); // the stored first message arrived: the pipe is running; from here the host reads nothing
+    // push until the app's own sends stall: the relay is then blocked inside a send towards the silent host
+    let chunk = vec![0u8; 60_000];
+    let mut stalled = false;
+    for _ in 0..4_000 {
+        match tokio::time::timeout(Duration::from_millis(300), app.ws.send(Message::binary(chunk.clone()))).await { Ok(Ok(())) => {}, Ok(Err(e)) => panic!("the relay closed the path before it could stall: {e}"), Err(_) => { stalled = true; break; } }
+    }
+    assert!(stalled, "could not fill the path to the silent peer");
+    tokio::time::sleep(Duration::from_millis(300)).await; // the relay is now parked inside a send towards the silent host
+    host.ws.send(Message::binary(p::c6(&app.akh, host.relay_ms + 3_600_000))).await.unwrap();
+    let t = std::time::Instant::now();
+    // the app side must see the close long before the 60 s send timeout (drain what is in flight first)
+    let mut closed = false;
+    while t.elapsed() < Duration::from_secs(5) {
+        match tokio::time::timeout(Duration::from_millis(500), app.ws.next()).await { Ok(None) | Ok(Some(Err(_))) | Ok(Some(Ok(Message::Close(_)))) => { closed = true; break; } _ => {} }
+    }
+    assert!(closed, "the pipe was held open by a blocked send");
+}

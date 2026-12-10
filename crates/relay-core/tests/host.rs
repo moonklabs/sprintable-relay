@@ -182,3 +182,40 @@ fn colliding_conn_id_is_redrawn() {
     assert_eq!(b.conn_id, [2; 16], "a conn_id already in use is never reissued");
     assert_eq!(h.slot_count(), 2);
 }
+
+#[test]
+fn a_claim_after_the_half_open_window_is_refused_even_before_housekeeping_ran() {
+    let mut h = HostEntry::new(8);
+    let g = h.admit(&open(), &mut rnd, &req(1, 0)).unwrap();
+    assert!(!h.pipe_established(&g.conn_id, 15_000), "15 s have passed since admission");
+    assert_eq!(h.slot_count(), 0, "the dead slot is removed, its cap is gone");
+    assert_eq!(h.expected_cap(&g.conn_id), None);
+}
+
+#[test]
+fn a_claim_after_the_token_ended_is_refused() {
+    let mut h = HostEntry::new(8);
+    let mut r = req(1, 0); r.token_exp_ms = r.now_ms + 5_000;
+    let g = h.admit(&open(), &mut rnd, &r).unwrap();
+    assert!(!h.pipe_established(&g.conn_id, 5_000));
+    assert_eq!(h.slot_count(), 0);
+    let g2 = h.admit(&open(), &mut rnd, &req(2, 6_000)).unwrap();
+    assert!(h.pipe_established(&g2.conn_id, 6_001));
+}
+
+#[test]
+fn a_pairing_claim_whose_lease_ran_out_is_refused_and_the_token_returns_to_free() {
+    let mut h = HostEntry::new(8);
+    let g = h.admit(&open(), &mut rnd, &preq(5, 0, "10.0.0.1")).unwrap();
+    // 14.9 s: inside the half-open window, so the slot check passes; the reservation lease is exactly as old as the slot
+    assert!(h.pipe_established(&g.conn_id, 14_900));
+    assert_eq!(h.pairing_state(&k(5)), Some(State::Active));
+    // a lease that expired while the slot object lived on: make the lease older than the slot by re-admitting later
+    let mut h = HostEntry::new(8);
+    let a = h.admit(&open(), &mut rnd, &preq(6, 0, "10.0.0.1")).unwrap();
+    h.pairing.tick(15_000); // the token table's own timer ran, the host's slot timer has not
+    assert_eq!(h.pairing_state(&k(6)), Some(State::Free));
+    assert!(!h.pipe_established(&a.conn_id, 14_999), "lease already gone: no pipe may stand on it");
+    assert_eq!(h.slot_count(), 0);
+    assert_eq!(h.pairing_state(&k(6)), Some(State::Free));
+}

@@ -87,11 +87,15 @@ impl HostEntry {
     }
 
     /// Host data door presented a valid claim: the pipe stands. Single use: false if already used or unknown.
+    /// A slot that has outlived its 15 s half-open window or its token is refused here even if housekeeping has not
+    /// reached it yet, and a claim whose pairing lease is no longer current is refused and the slot removed.
     pub fn pipe_established(&mut self, conn_id: &[u8; 16], mono_ms: u64) -> bool {
-        let Some(s) = self.slots.get_mut(conn_id) else { return false };
+        let Some(s) = self.slots.get(conn_id) else { return false };
         if s.established { return false; }
-        s.established = true;
-        if let Some(l) = s.lease { self.pairing.pipe_established(&l, mono_ms); }
+        let lease = s.lease;
+        if mono_ms.saturating_sub(s.created) >= HALF_OPEN_MS || mono_ms >= s.token_end { self.closed(conn_id); return false; }
+        if let Some(l) = lease { if !self.pairing.pipe_established(&l, mono_ms) { self.closed(conn_id); return false; } }
+        if let Some(s) = self.slots.get_mut(conn_id) { s.established = true; }
         true
     }
 
