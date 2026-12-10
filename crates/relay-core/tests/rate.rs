@@ -55,6 +55,14 @@ fn bucket_arithmetic_cannot_overflow() {
     let mut b = TokenBucket::new(u64::MAX, u64::MAX, 0);
     assert!(b.take(0, u64::MAX));
     assert!(b.take(u64::MAX, 1));
+    // a product that overflows 64 bits but stays below the burst must be refilled exactly (no saturation)
+    let burst = 1_000_000_000_000_000_000u64;
+    let mut d = TokenBucket::new(u64::MAX, burst, 0);
+    assert!(d.take(0, burst));
+    assert!(d.take(2, 0));
+    let want = ((2u128 * u64::MAX as u128) / 1000) as u64;
+    assert!(want < burst);
+    assert_eq!(d.level(), want, "exact refill through a 128-bit product");
     let mut c = TokenBucket::new(1_000_000, 5, 0);
     assert!(c.take(0, 5));
     assert!(c.take(u64::MAX / 2, 5));
@@ -112,17 +120,46 @@ fn a_new_key_in_a_full_table_does_not_cost_a_table_scan() {
     for k in 0..n as u32 { assert!(w.allow(&k, k as u64, k as u64, 1)); }
     assert_eq!(w.keys(), n);
     let before = w.work();
-    for k in 0..200u32 { assert!(!w.allow(&(n as u32 + k), 0, 0, 2), "table full: refused"); }
+    for k in 0..200u32 { assert!(!w.allow(&(n as u32 + k), 0, 0, 2), "table full of live keys: refused"); }
     let per_call = (w.work() - before) as f64 / 200.0;
     assert!(per_call <= 4.0, "refusing a new key at a full table took {per_call} steps per call (table size {n})");
-    // expiry is paid for once per event, not per call: after the window everything drains in n steps total
+}
+
+#[test]
+fn everything_expiring_at_once_is_drained_in_bounded_slices_never_in_one_call() {
+    let n = 20_000usize;
+    let mut w = WindowLimiter::<u32>::new(5, 60_000, Caps { max_keys: n, per_group1: n, per_group2: n });
+    for k in 0..n as u32 { for e in 0..3u64 { assert!(w.allow(&k, k as u64, k as u64, 1 + e)); } }
+    assert_eq!(w.queued(), 3 * n);
+    // the whole table is past its window; one request must not pay for it
     let before = w.work();
-    assert!(w.allow(&999_999, 1, 1, 70_000));
-    assert!((w.work() - before) as usize <= n + 2);
-    assert_eq!(w.keys(), 1);
-    let before = w.work();
-    for k in 0..100u32 { w.allow(&(2_000_000 + k), k as u64, k as u64, 70_001); }
-    assert!((w.work() - before) / 100 <= 3, "steady state is constant per call");
+    assert!(w.allow(&5_000_000, 1, 1, 70_000));
+    let one_call = w.work() - before;
+    assert!(one_call <= 40, "one request after a mass expiry did {one_call} steps");
+    // a request for a key whose own events expired sees the right count at once, without waiting for housekeeping
+    // key 19_999 sits at the very end of the queue: housekeeping has not reached it, only its own trim can help
+    let last = n as u32 - 1;
+    for _ in 0..5 { assert!(w.allow(&last, last as u64, last as u64, 70_001), "its old events are gone, so the full limit is available again"); }
+    assert!(!w.allow(&last, last as u64, last as u64, 70_002));
+    // housekeeping drains the rest in slices of a fixed size
+    let mut ticks = 0;
+    loop {
+        let before = w.work();
+        let d = w.maintain(70_003, 1_000);
+        assert!(w.work() - before <= 1_000 + 1, "a housekeeping slice stays within its budget");
+        ticks += 1;
+        if d == 0 { break; }
+        assert!(ticks < 200, "drain does not finish");
+    }
+    assert!(w.keys() <= 3, "only the keys used after the expiry are left, got {}", w.keys());
+}
+
+#[test]
+fn a_full_table_of_expired_keys_still_admits_a_new_key() {
+    let mut w = WindowLimiter::<u32>::new(2, 1_000, Caps { max_keys: 500, per_group1: 500, per_group2: 500 });
+    for k in 0..500u32 { assert!(w.allow(&k, k as u64, k as u64, 0)); }
+    assert!(!w.allow(&9_999, 1, 1, 10));
+    assert!(w.allow(&9_999, 1, 1, 2_000), "everything expired: room is made inline, bounded");
 }
 
 #[test]
@@ -172,4 +209,26 @@ fn expired_keys_give_their_block_places_back() {
     assert!(w.allow(&3, 5, 9, 1_500), "both keys expired: the block has room again");
     assert!(w.allow(&4, 5, 9, 1_500));
     assert!(!w.allow(&5, 5, 9, 1_501));
+}
+
+#[test]
+fn a_full_table_whose_front_events_belong_to_one_busy_key_still_makes_room() {
+    // 60 events of key 0 sit at the front of the queue; the other 59 keys fill the table. Everything has expired.
+    let mut w = WindowLimiter::<u32>::new(60, 1_000, Caps { max_keys: 60, per_group1: 100, per_group2: 100 });
+    for _ in 0..60 { assert!(w.allow(&0, 0, 0, 0)); }
+    for k in 1..60u32 { assert!(w.allow(&k, k as u64, k as u64, 1)); }
+    assert!(!w.allow(&1_000, 500, 500, 2), "full of live keys");
+    assert!(w.allow(&1_000, 500, 500, 2_000), "a bigger inline pass frees room even though 32 events free no key");
+}
+
+#[test]
+fn draining_an_event_the_key_already_trimmed_never_removes_a_newer_one() {
+    let mut w = WindowLimiter::<u16>::new(2, 1_000, roomy());
+    for k in 100..160u16 { assert!(w.allow(&k, k as u64, k as u64, 0)); } // 60 older events ahead of key 1 in the queue
+    assert!(w.allow(&1, 0, 0, 0));
+    // the inline pass only reaches 32 events, so key 1's old event is still queued when its own trim removes it
+    assert!(w.allow(&1, 0, 0, 1_500), "own trim removed the old event, this one is new");
+    w.maintain(1_501, 1_000); // drains everything, including the stale queue entry of key 1
+    assert!(w.allow(&1, 0, 0, 1_503));
+    assert!(!w.allow(&1, 0, 0, 1_504), "the event at 1500 is still counted: 1500 and 1503 are two events");
 }

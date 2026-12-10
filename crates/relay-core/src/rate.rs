@@ -44,6 +44,10 @@ impl Caps {
     pub fn with_share(max_keys: usize, share_pct: usize) -> Caps { Caps { max_keys, per_group1: 256, per_group2: (max_keys * share_pct / 100).max(1) } }
 }
 
+/// expired events dropped inline per call; a bigger pass runs when the table is full and housekeeping does the rest
+const EXPIRE_PER_CALL: usize = 32;
+const EXPIRE_WHEN_FULL: usize = 1024;
+
 struct Entry { hits: VecDeque<u64>, g1: u64, g2: u64 }
 
 /// At most `limit` events per key in any `window_ms` span. Expired events are removed from a time-ordered queue as
@@ -62,27 +66,53 @@ impl<K: Hash + Eq + Clone> WindowLimiter<K> {
         WindowLimiter { limit, window_ms, caps, keys: HashMap::new(), order: VecDeque::new(), g1: HashMap::new(), g2: HashMap::new(), work: 0 }
     }
 
-    fn expire(&mut self, now_ms: u64) {
-        while let Some((t, _)) = self.order.front() {
+    /// Drops at most `budget` expired events from the time-ordered queue; returns how many it dropped.
+    fn expire(&mut self, now_ms: u64, budget: usize) -> usize {
+        let mut done = 0;
+        while done < budget {
+            let Some((t, _)) = self.order.front() else { break };
             if now_ms.saturating_sub(*t) < self.window_ms { break; }
-            self.work += 1;
-            let (_, k) = self.order.pop_front().unwrap();
-            let gone = match self.keys.get_mut(&k) { Some(e) => { e.hits.pop_front(); e.hits.is_empty() } None => false };
+            self.work += 1; done += 1;
+            let (t, k) = self.order.pop_front().unwrap();
+            // the key may have trimmed this event itself already (then its front is newer than `t`): only pop a matching one
+            let gone = match self.keys.get_mut(&k) {
+                Some(e) => { if e.hits.front().map_or(false, |f| *f <= t) { e.hits.pop_front(); } e.hits.is_empty() }
+                None => false,
+            };
             if gone { let e = self.keys.remove(&k).unwrap(); dec(&mut self.g1, e.g1); dec(&mut self.g2, e.g2); }
         }
+        done
     }
+
+    /// Background housekeeping: drop up to `budget` expired events. The caller runs this on a timer with a small budget
+    /// so a table that expires all at once drains over several short lock holds instead of inside one request.
+    pub fn maintain(&mut self, now_ms: u64, budget: usize) -> usize { self.expire(now_ms, budget) }
+    /// events still queued (expired ones included until they are drained)
+    pub fn queued(&self) -> usize { self.order.len() }
+
+    fn drop_key(&mut self, key: &K) { if let Some(e) = self.keys.remove(key) { dec(&mut self.g1, e.g1); dec(&mut self.g2, e.g2); } }
 
     /// Records the event and returns true if it is within the limit; a refused event is not recorded.
     /// `g1` / `g2` are the key's block ids (e.g. its /24 and /16, or /48 and /32 for IPv6).
     pub fn allow(&mut self, key: &K, g1: u64, g2: u64, now_ms: u64) -> bool {
         self.work += 1;
-        self.expire(now_ms);
+        self.expire(now_ms, EXPIRE_PER_CALL);
+        // a key's own expired events are trimmed exactly here (at most `limit` of them), so the count is right even
+        // while older events of other keys wait in the queue for the housekeeping pass
+        let window = self.window_ms;
+        let mut empty = false;
+        if let Some(e) = self.keys.get_mut(key) {
+            while e.hits.front().map_or(false, |t| now_ms.saturating_sub(*t) >= window) { e.hits.pop_front(); }
+            empty = e.hits.is_empty();
+        }
+        if empty { self.drop_key(key); }
         match self.keys.get_mut(key) {
             Some(e) => {
                 if e.hits.len() >= self.limit { return false; }
                 e.hits.push_back(now_ms);
             }
             None => {
+                if self.keys.len() >= self.caps.max_keys { self.expire(now_ms, EXPIRE_WHEN_FULL); }
                 if self.keys.len() >= self.caps.max_keys { return false; }
                 if self.g1.get(&g1).copied().unwrap_or(0) >= self.caps.per_group1 { return false; }
                 if self.g2.get(&g2).copied().unwrap_or(0) >= self.caps.per_group2 { return false; }
