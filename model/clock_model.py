@@ -60,9 +60,19 @@ class Relay:
         if key in s.mem and s.mem[key]>sn: return False
         return exp>max(sn,s.disk['hwm'])
 
-def run(args):
+def snap(r): return [r.state, bool(r.push), bool(r.reject_new), r.disk['hwm']]
+def run(args, log=None, deliver_p=0.3):
     var,seed,days=args; rng=random.Random(seed)
+    tk=[None]   # pending tick range [t0,count,off,synced,last_t]
+    def flush():
+        if tk[0]:
+            t0,n,off_,sy,_=tk[0]; log.append(['ticks',t0,n,off_,sy,snap(r)]); tk[0]=None
+    def log_tick(T_,off_,sy):
+        if log is None: return
+        if tk[0] and tk[0][2]==off_ and tk[0][3]==sy and T_==tk[0][4]+TICK: tk[0][1]+=1; tk[0][4]=T_
+        else: flush(); tk[0]=[T_,1,off_,sy,T_]
     T=10*D; off=0; disk={'hwm':None,'recs':{}}; r=Relay(var,disk); r.start(T,T,True)
+    if log is not None: log.append(['start',T,T,True,snap(r)])
     revoked={}; rev_n=0; viol=0; pushoff=0; end=T+days*D; fix_at=None; revert=None; LOG=[]
     nextev=T+rng.randint(60,6*H)
     def L(m): LOG.append(f'T={(T-10*D)/H:.2f}h off={off/H:.2f}h st={r.state} push={r.push} safe-T={(r.safe(T)-T)/H:.2f}h hwm-T={((r.disk["hwm"] or 0)-T)/H:.2f}h '+m)
@@ -83,22 +93,37 @@ def run(args):
                     off=rng.choice([20*H,400*D,-400*D,-20*H]); revert=(T+rng.choice([H,10*H,D,3*D]),0); fix_at=None   # -2d/-3d 'synced' faults = documented residual, excluded
                 elif err: off=err; fix_at=T+rng.choice([2*MIN,3*MIN,15*MIN,H]); revert=None
                 synced = fix_at is None
+                if log is not None: flush()
                 r.start(T,T+off,synced)
+                if log is not None: log.append(['start',T,T+off,synced,snap(r)])
             elif e<0.85: T+=rng.choice([H,D,3*D])         # suspend (CLOCK_BOOTTIME counts it)
             if T>end: break
+        log_tick(T,off,synced)   # before the tick: a flush then snapshots the state after the previous batch
         r.tick(T,T+off,synced,rng)
-        if not r.up and rng.random()<0.001: r.start(T,T+off,synced)
+        if not r.up and rng.random()<0.001:
+            r.start(T,T+off,synced)
+            if log is not None: flush(); log.append(['start',T,T+off,synced,snap(r)])
         if rng.random()<0.004 and rev_n<12:
             key=rev_n; rev_n+=1; u=r.revoke(T,key); L(f'REVOKE k={key} until-T={(u-T)/H if u else None}')
+            if log is not None: flush(); log.append(['revoke',T,key,u,snap(r)])
             if u is not None: revoked[key]=T+rng.randint(H,GRANT_MAX)
         for key,exp in revoked.items():
-            if rng.random()<0.3 and r.deliver(T,key,exp) and T<exp:
+            if rng.random()<deliver_p:
+              ok=r.deliver(T,key,exp)
+              if log is not None: flush(); log.append(['deliver',T,key,exp,ok,snap(r)])
+              if ok and T<exp:
                 viol+=1
                 if viol==1 and DEBUG: L(f'VIOLATION k={key} exp-T={(exp-T)/H:.2f}h'); print('\n'.join(LOG[-14:]))
         if not r.push: pushoff+=TICK
     return (viol,pushoff)
 
 if __name__=='__main__':
+    if sys.argv[1]=='export':
+        import json
+        var,seed,out=sys.argv[2],int(sys.argv[3]),sys.argv[4]; days=int(sys.argv[5]) if len(sys.argv)>5 else 12
+        lg=[]; res=run((var,seed,days),log=lg,deliver_p=0.02)
+        json.dump({'variant':var,'seed':seed,'days':days,'violations':res[0],'pushoff_s':res[1],'ops':lg},open(out,'w'),separators=(',',':'))
+        print(var,seed,len(lg),'ops',res); sys.exit()
     if sys.argv[1]=='trace':
         DEBUG=True; print(run((sys.argv[2],int(sys.argv[3]),12))); sys.exit()
     n=int(sys.argv[1]); vars_=sys.argv[2].split(','); days=int(sys.argv[3]) if len(sys.argv)>3 else 12

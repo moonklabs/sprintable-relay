@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/relay-proto", "crates/relay-vectors"]
+members = ["crates/relay-proto", "crates/relay-vectors", "crates/relay-clock"]
 
 [workspace.package]
 edition = "2024"
