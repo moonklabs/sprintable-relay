@@ -2,6 +2,7 @@ use crate::http::{self, Head};
 use futures_util::{SinkExt, StreamExt};
 use relay_core::control::{Admit, CloseKind, ControlSession, Ctx, Event, Policy};
 use relay_core::host::{AdmitReq, HostEntry, Refuse};
+use relay_core::preauth::{Kind as PreKind, Limits as PreLimits, Preauth, Ticket};
 use relay_core::ptoken::ip_prefix;
 use relay_proto as p;
 use std::collections::HashMap;
@@ -39,13 +40,14 @@ pub struct Config {
     pub half_open: Duration,
     pub idle: Duration,
     pub max_pipe_life: Duration,
+    pub preauth: PreLimits,
 }
 impl Config {
     pub fn new(aud: [u8; 32]) -> Config {
         Config { aud, max_token_ttl_s: 2_592_000, max_pipes: 8, pow_bits: 0, max_hosts: 100_000, first_msg_lens: vec![125, 51],
             head_wait: Duration::from_secs(5), c2_wait: Duration::from_secs(5), c8_wait: Duration::from_secs(5), a2_wait: Duration::from_secs(3),
             claim_wait: Duration::from_secs(5), refusal_delay: Duration::from_millis(300), half_open: Duration::from_secs(15),
-            idle: Duration::from_secs(60), max_pipe_life: Duration::from_secs(24 * 3600) }
+            idle: Duration::from_secs(60), max_pipe_life: Duration::from_secs(24 * 3600), preauth: PreLimits::default() }
     }
 }
 
@@ -66,17 +68,25 @@ type ConnId = [u8; 16];
 #[derive(Default)]
 pub struct Metrics {
     pub control_open: AtomicU64, pub pipes_established: AtomicU64, pub a2_refused: AtomicU64, pub a2_admitted: AtomicU64,
-    pub claims_failed: AtomicU64, pub pipes_open: AtomicU64,
+    pub claims_failed: AtomicU64, pub pipes_open: AtomicU64, pub preauth_refused: AtomicU64,
 }
 
 pub struct Relay {
     pub cfg: Config,
     hosts: Mutex<HashMap<HostId, Arc<Mutex<HostInner>>>>,
     conns: Mutex<HashMap<ConnId, HostId>>,
+    preauth: Mutex<Preauth>,
     start: Instant,
     wall0_ms: u64,
     pub metrics: Metrics,
 }
+
+/// Holds one pre-auth budget place; returns it when released or dropped (whichever first).
+struct PreGuard { relay: Arc<Relay>, t: Option<Ticket> }
+impl PreGuard {
+    fn release(&mut self) { if let Some(t) = self.t.take() { self.relay.preauth.lock().unwrap().leave(t); } }
+}
+impl Drop for PreGuard { fn drop(&mut self) { self.release(); } }
 
 fn rand(b: &mut [u8]) { getrandom::fill(b).expect("os randomness"); }
 
@@ -93,7 +103,7 @@ fn hex16(s: &str) -> Option<[u8; 16]> { let v = hex::decode(s).ok()?; v.try_into
 
 impl Relay {
     pub fn new(cfg: Config, wall_now_ms: u64) -> Arc<Relay> {
-        Arc::new(Relay { cfg, hosts: Mutex::new(HashMap::new()), conns: Mutex::new(HashMap::new()), start: Instant::now(), wall0_ms: wall_now_ms, metrics: Metrics::default() })
+        Arc::new(Relay { preauth: Mutex::new(Preauth::new(cfg.preauth)), cfg, hosts: Mutex::new(HashMap::new()), conns: Mutex::new(HashMap::new()), start: Instant::now(), wall0_ms: wall_now_ms, metrics: Metrics::default() })
     }
     /// stand-in for `safe_now`: wall time at start plus monotonic elapsed (the durable revocation clock replaces this).
     pub fn now_ms(&self) -> u64 { self.wall0_ms + self.start.elapsed().as_millis() as u64 }
@@ -127,13 +137,17 @@ impl Relay {
             let cid = hex16(path.strip_prefix("/r/v1/h/").unwrap()).unwrap();
             match self.lookup_waiting(&cid) { Some(h) => Some((cid, h)), None => { let _ = io.write_all(http::NOT_FOUND).await; return; } }
         } else { None };
+        let pk = match kind { 0 => PreKind::C2, 1 => PreKind::A2, _ => PreKind::HostDoor };
+        let ticket = self.preauth.lock().unwrap().enter(pk, ip);
+        let Ok(ticket) = ticket else { self.metrics.preauth_refused.fetch_add(1, Ordering::Relaxed); let _ = io.write_all(http::NOT_FOUND).await; return; };
+        let guard = PreGuard { relay: self.clone(), t: Some(ticket) };
         let accept = derive_accept_key(head.ws_key.as_ref().unwrap().as_bytes());
         if io.write_all(&http::switching(&accept)).await.is_err() { return; }
         let ws = WebSocketStream::from_raw_socket(io, Role::Server, Some(ws_config())).await;
         match kind {
-            0 => self.control_door(ws, ip).await,
-            1 => { let hid = hex32(path.strip_prefix("/r/v1/a/").unwrap()).unwrap(); self.app_door(ws, hid, ip).await }
-            _ => { let (cid, h) = host_conn.unwrap(); self.host_door(ws, cid, h).await }
+            0 => self.control_door(ws, ip, guard).await,
+            1 => { let hid = hex32(path.strip_prefix("/r/v1/a/").unwrap()).unwrap(); self.app_door(ws, hid, ip, guard).await }
+            _ => { let (cid, h) = host_conn.unwrap(); self.host_door(ws, cid, h, guard).await }
         }
     }
 
@@ -147,12 +161,12 @@ impl Relay {
     pub fn render_metrics(&self) -> String {
         let m = &self.metrics;
         let g = |a: &AtomicU64| a.load(Ordering::Relaxed);
-        format!("relay_hosts {}\nrelay_pipes_open {}\nrelay_pipes_established_total {}\nrelay_a2_admitted_total {}\nrelay_a2_refused_total {}\nrelay_claims_failed_total {}\n",
-            self.host_count(), g(&m.pipes_open), g(&m.pipes_established), g(&m.a2_admitted), g(&m.a2_refused), g(&m.claims_failed))
+        format!("relay_hosts {}\nrelay_pipes_open {}\nrelay_pipes_established_total {}\nrelay_a2_admitted_total {}\nrelay_a2_refused_total {}\nrelay_claims_failed_total {}\nrelay_preauth_refused_total {}\n",
+            self.host_count(), g(&m.pipes_open), g(&m.pipes_established), g(&m.a2_admitted), g(&m.a2_refused), g(&m.claims_failed), g(&m.preauth_refused))
     }
 
     // ---- host control door ---------------------------------------------------------------------------
-    async fn control_door(self: Arc<Self>, mut ws: Ws, _ip: IpAddr) {
+    async fn control_door(self: Arc<Self>, mut ws: Ws, _ip: IpAddr, mut guard: PreGuard) {
         let mut nonce = [0u8; 32]; rand(&mut nonce);
         let (session, c1) = ControlSession::new(self.cfg.aud, nonce, self.now_ms(), self.cfg.pow_bits,
             Policy { max_token_ttl_s: self.cfg.max_token_ttl_s, max_pipes: self.cfg.max_pipes });
@@ -194,6 +208,7 @@ impl Relay {
                         let old = self.hosts.lock().unwrap().insert(host_id, inner.clone());
                         if let Some(old) = old { self.shutdown_host(&old); }
                         shared = Some(inner);
+                        guard.release();
                     }
                     Event::Open { .. } => { self.metrics.control_open.fetch_add(1, Ordering::Relaxed); }
                     Event::Revoke { app_key_hash } => if let Some(h) = &shared { let mut g = h.lock().unwrap(); let ids = g.entry.close_for_app_key(&app_key_hash); Self::signal(&mut g, &ids); }
@@ -226,12 +241,13 @@ impl Relay {
     fn finish_control(&self, shared: &Option<Arc<Mutex<HostInner>>>) { if let Some(h) = shared { self.shutdown_host(h); } }
 
     // ---- app door ------------------------------------------------------------------------------------
-    async fn app_door(self: Arc<Self>, mut ws: Ws, host_id: HostId, ip: IpAddr) {
+    async fn app_door(self: Arc<Self>, mut ws: Ws, host_id: HostId, ip: IpAddr, mut guard: PreGuard) {
         let mut nonce = [0u8; 32]; rand(&mut nonce);
         if ws.send(Message::binary(p::a1(&nonce, self.now_ms()))).await.is_err() { return; }
         let a2 = match tokio::time::timeout(self.cfg.a2_wait, ws.next()).await { Ok(Some(Ok(Message::Binary(b)))) => b, _ => { close_normal(&mut ws).await; return; } };
         let t_recv = tokio::time::Instant::now();
         let granted = self.admit_a2(&a2, &nonce, &host_id, ip);
+        if granted.is_ok() { guard.release(); }
         let (g, host, close_rx, hand_rx) = match granted {
             Ok(x) => x,
             Err(()) => { self.metrics.a2_refused.fetch_add(1, Ordering::Relaxed); tokio::time::sleep_until(t_recv + self.cfg.refusal_delay).await; close_normal(&mut ws).await; return; }
@@ -292,7 +308,7 @@ impl Relay {
     }
 
     // ---- host data door ------------------------------------------------------------------------------
-    async fn host_door(self: Arc<Self>, mut ws: Ws, conn_id: ConnId, host: Arc<Mutex<HostInner>>) {
+    async fn host_door(self: Arc<Self>, mut ws: Ws, conn_id: ConnId, host: Arc<Mutex<HostInner>>, mut guard: PreGuard) {
         let t0 = tokio::time::Instant::now();
         let frame = match tokio::time::timeout(self.cfg.claim_wait, ws.next()).await { Ok(Some(Ok(Message::Binary(b)))) => b, _ => { self.metrics.claims_failed.fetch_add(1, Ordering::Relaxed); close_normal(&mut ws).await; return; } };
         let t_recv = tokio::time::Instant::now().max(t0);
@@ -303,6 +319,7 @@ impl Relay {
             let inner = &mut *g;
             if inner.entry.pipe_established(&conn_id, self.mono_ms()) { inner.slots.get_mut(&conn_id).and_then(|s| s.handoff.take()) } else { None }
         } else { None };
+        if handoff.is_some() { guard.release(); }
         match handoff {
             Some(tx) => { self.metrics.pipes_established.fetch_add(1, Ordering::Relaxed); if let Err(mut ws) = tx.send(ws) { close_normal(&mut ws).await; } }
             None => { self.metrics.claims_failed.fetch_add(1, Ordering::Relaxed); tokio::time::sleep_until(t_recv + self.cfg.refusal_delay).await; close_normal(&mut ws).await; }

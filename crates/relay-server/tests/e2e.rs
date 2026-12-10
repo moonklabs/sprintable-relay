@@ -303,3 +303,39 @@ async fn pipe_closes_after_idle_and_after_max_life() {
     for _ in 0..8 { let _ = data.send(Message::binary(vec![1u8])).await; tokio::time::sleep(Duration::from_millis(100)).await; }
     assert!(closes_within(&mut app.ws, Duration::from_secs(2)).await.is_some(), "kept alive by traffic yet closed at max life");
 }
+
+#[tokio::test]
+async fn pre_auth_budget_refuses_newcomers_with_404_and_never_evicts() {
+    let (r, addr) = start(|c| { c.preauth.per_ip = 2; c.a2_wait = Duration::from_millis(1500); }).await;
+    let host_id = hex::encode([3u8; 32]);
+    let mut a = connect(addr, &format!("/r/v1/a/{host_id}")).await.unwrap();
+    let mut b = connect(addr, &format!("/r/v1/a/{host_id}")).await.unwrap();
+    assert!(connect(addr, &format!("/r/v1/a/{host_id}")).await.err().unwrap().contains("404"), "third socket from the same address");
+    assert!(connect(addr, "/r/v1/host").await.err().unwrap().contains("404"), "the per-address cap spans all door kinds");
+    assert_eq!(next_bin(&mut a).await.unwrap().len(), 42, "sockets already in are not evicted");
+    assert_eq!(next_bin(&mut b).await.unwrap().len(), 42);
+    assert_eq!(r.metrics.preauth_refused.load(std::sync::atomic::Ordering::Relaxed), 2);
+    // when they time out the places come back
+    assert!(closes_within(&mut a, Duration::from_secs(3)).await.is_some());
+    assert!(closes_within(&mut b, Duration::from_secs(3)).await.is_some());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(connect(addr, &format!("/r/v1/a/{host_id}")).await.is_ok());
+}
+
+#[tokio::test]
+async fn an_admitted_app_stops_counting_as_pre_auth() {
+    let (_r, addr) = start(|c| { c.preauth.per_ip = 3; c.half_open = Duration::from_secs(10); }).await;
+    let mut host = register(addr, "h1").await; // its control socket left pre-auth at registration
+    let mut keep = Vec::new();
+    for i in 0..2 { let a = app_connect(addr, &host, &format!("a{i}")).await; let c4 = next_bin(&mut host.ws).await.unwrap(); keep.push((a, c4)); }
+    let _data = host_claim(addr, &host, &keep[0].1).await; // a pipe stands too
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // two waiting INCOMING sockets, one pipe and the control socket hold no pre-auth places: three newcomers fit, a fourth does not
+    let pending: Vec<Cli> = {
+        let mut v = Vec::new();
+        for _ in 0..3 { v.push(connect(addr, &format!("/r/v1/a/{}", hex::encode([3u8; 32]))).await.expect("pre-auth place free")); }
+        v
+    };
+    assert!(connect(addr, &format!("/r/v1/a/{}", hex::encode([3u8; 32]))).await.err().unwrap().contains("404"));
+    drop(pending);
+}
