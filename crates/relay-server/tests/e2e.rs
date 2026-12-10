@@ -142,7 +142,7 @@ async fn every_refusal_looks_the_same_and_waits_for_the_floor() {
     let nobody = key("ghost");
     let ghost = HostCtl { ws: connect(addr, "/r/v1/host").await.unwrap(), sk: nobody, relay_ms: 0 };
     let mut a = app_connect(addr, &ghost, "a1").await;
-    let t_a = closes_within(&mut a.ws, Duration::from_secs(3)).await.expect("closes");
+    let t_a = closes_normal_within(&mut a.ws, Duration::from_secs(3)).await.expect("closes");
     // (b) real host but a token signed by someone else
     let impostor = HostCtl { ws: connect(addr, "/r/v1/host").await.unwrap(), sk: key("h1-impostor"), relay_ms: 0 };
     let host_id = p::host_id(&p::pub_raw(&host.sk));
@@ -153,12 +153,12 @@ async fn every_refusal_looks_the_same_and_waits_for_the_floor() {
     let tok = p::make_token(&impostor.sk, &p::app_key_hash(&pub_a), now - 1000, now + 7_000_000, &aud).encode();
     let sig = p::sign_low_s(&sk_app, &p::app_sign_input(&aud, &nonce, &tok, &host_id));
     ws.send(Message::binary(p::a2(&tok, &pub_a, &sig))).await.unwrap();
-    let t_b = closes_within(&mut ws, Duration::from_secs(3)).await.expect("closes");
+    let t_b = closes_normal_within(&mut ws, Duration::from_secs(3)).await.expect("closes");
     // (c) garbage
     let mut ws = connect(addr, &format!("/r/v1/a/{}", hex::encode(host_id))).await.unwrap();
     let _ = next_bin(&mut ws).await.unwrap();
     ws.send(Message::binary(vec![0u8; 308])).await.unwrap();
-    let t_c = closes_within(&mut ws, Duration::from_secs(3)).await.expect("closes");
+    let t_c = closes_normal_within(&mut ws, Duration::from_secs(3)).await.expect("closes");
     for t in [t_a, t_b, t_c] { assert!(t >= Duration::from_millis(180), "closed before the floor: {t:?}"); assert!(t < Duration::from_millis(600), "closed far after the floor: {t:?}"); }
 }
 
@@ -207,7 +207,8 @@ async fn wrong_length_first_message_closes_the_waiting_app() {
 
 #[tokio::test]
 async fn bad_claim_signature_does_not_open_the_pipe() {
-    let (_r, addr) = start(|_| {}).await;
+    // a pool of one: a permit leaked by the failed claim would make the valid claim below fail on any machine
+    let (_r, addr) = start(|c| c.verify_pool = 1).await;
     let mut host = register(addr, "h1").await;
     let mut app = app_connect(addr, &host, "a1").await;
     let c4 = next_bin(&mut host.ws).await.unwrap();
