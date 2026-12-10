@@ -33,6 +33,8 @@ async fn main() {
     let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
     let relay = Relay::new(cfg, wall);
     let l = tokio::net::TcpListener::bind(&listen).await.unwrap_or_else(|e| die(format!("bind {listen}: {e}")));
-    eprintln!("relay {canonical} listening on {listen} ({})", if acceptor.is_some() { "tls" } else { "plain" });
+    // the address that was really bound (a configured port 0 becomes the port the system chose): tests and scripts read it from here
+    let bound = l.local_addr().map_or_else(|_| listen.clone(), |a| a.to_string());
+    eprintln!("relay {canonical} listening on {bound} ({})", if acceptor.is_some() { "tls" } else { "plain" });
     tls::serve(relay, l, acceptor, max_conns).await;
 }
