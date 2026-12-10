@@ -20,13 +20,14 @@ async fn start_tls(cert_pem: &str, key_pem: &str, tune: impl FnOnce(&mut Config)
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     let acc = tls::acceptor_from_pem(cert_pem.as_bytes(), key_pem.as_bytes()).unwrap();
-    tokio::spawn(tls::serve(relay, l, Some(acc)));
+    tokio::spawn(tls::serve(relay, l, Some(acc), 1_000));
     addr
 }
 
 fn connector(der: Vec<u8>) -> TlsConnector {
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(der)).unwrap();
+    #[allow(deprecated)]
     let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
     let cfg = ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth();
     TlsConnector::from(Arc::new(cfg))
@@ -74,4 +75,79 @@ async fn a_stalled_tls_handshake_is_dropped_after_the_head_budget() {
     let r = tokio::time::timeout(Duration::from_secs(3), s.read(&mut b)).await.expect("server closed it");
     assert!(matches!(r, Ok(0) | Err(_)));
     assert!(t.elapsed() < Duration::from_millis(1500), "{:?}", t.elapsed());
+}
+
+#[tokio::test]
+async fn a_flood_of_half_open_connections_is_capped_and_the_cap_frees_up() {
+    let (c, k, _) = cert();
+    let mut cfg = Config::new(p::aud_hash("wss://relay.test"));
+    cfg.head_wait = Duration::from_millis(400);
+    let relay = Relay::new(cfg, wall());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(tls::serve(relay, l, Some(tls::acceptor_from_pem(c.as_bytes(), k.as_bytes()).unwrap()), 2));
+    let mut held: Vec<tokio::net::TcpStream> = Vec::new();
+    for _ in 0..2 { held.push(tokio::net::TcpStream::connect(addr).await.unwrap()); }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut third = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut b = [0u8; 8];
+    let r = tokio::time::timeout(Duration::from_millis(250), third.read(&mut b)).await.expect("the third socket is closed at once, not held");
+    assert!(matches!(r, Ok(0) | Err(_)));
+    // the two held ones are still being waited on, and are dropped by the head budget, which frees the cap
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let mut fourth = tokio::net::TcpStream::connect(addr).await.unwrap();
+    fourth.write_all(&[0x16, 0x03, 0x01]).await.unwrap();
+    let r = tokio::time::timeout(Duration::from_millis(1500), fourth.read(&mut b)).await.expect("a socket is accepted again and then dropped by the budget");
+    assert!(matches!(r, Ok(0) | Err(_)));
+    drop(held);
+}
+
+struct Failing(std::sync::atomic::AtomicU64);
+impl tls::Accept for Failing {
+    async fn accept(&self) -> std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Err(std::io::Error::other("out of descriptors"))
+    }
+}
+
+#[tokio::test]
+async fn a_failing_accept_backs_off_instead_of_spinning() {
+    let relay = Relay::new(Config::new(p::aud_hash("wss://relay.test")), wall());
+    let f = Arc::new(Failing(std::sync::atomic::AtomicU64::new(0)));
+    struct Shared(Arc<Failing>);
+    impl tls::Accept for Shared { async fn accept(&self) -> std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> { self.0.accept().await } }
+    let h = tokio::spawn(tls::serve(relay, Shared(f.clone()), None, 10));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    h.abort();
+    let n = f.0.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(n >= 3 && n <= 40, "accept was retried {n} times in 500 ms");
+    assert_eq!(tls::next_backoff(Duration::ZERO), Duration::from_millis(10));
+    assert_eq!(tls::next_backoff(Duration::from_millis(600)), Duration::from_secs(1), "capped");
+}
+
+#[tokio::test]
+async fn the_handshake_and_the_request_head_share_one_deadline() {
+    let (c, k, der) = cert();
+    let addr = start_tls(&c, &k, |cfg| cfg.head_wait = Duration::from_millis(800)).await;
+    let t = std::time::Instant::now();
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await; // a slow handshake: most of the budget is spent before it even starts
+    let mut s = connector(der).connect(ServerName::try_from("relay.test").unwrap(), tcp).await.expect("handshake still inside the budget");
+    // then no request head at all: the server must give up at ~800 ms after accept, not 800 ms after the handshake
+    let mut b = [0u8; 8];
+    let r = tokio::time::timeout(Duration::from_millis(1500), s.read(&mut b)).await.expect("closed");
+    assert!(matches!(r, Ok(_) | Err(_)));
+    assert!(t.elapsed() < Duration::from_millis(1150), "took {:?}: the head got a fresh budget after the handshake", t.elapsed());
+}
+
+#[test]
+fn key_and_certificate_errors_are_fixed_texts_that_never_quote_the_file() {
+    // the parser quotes a malformed section-start line (as a byte list), so «does not contain the text» would prove nothing:
+    // the errors must be exactly these constant texts
+    let (c, _k, _) = cert();
+    let bad_key = "-----BEGIN SECRETMARKER-12345 broken\n";
+    let e = tls::acceptor_from_pem(c.as_bytes(), bad_key.as_bytes()).err().expect("rejected");
+    assert_eq!(e, "private key file is not a readable PEM private key (its contents are not shown)");
+    let e = tls::acceptor_from_pem(b"-----BEGIN CERTIFICATE-----\nCERTMARKER!!\n-----END CERTIFICATE-----\n", b"").err().expect("rejected");
+    assert_eq!(e, "certificate file is not a readable PEM certificate chain");
 }
