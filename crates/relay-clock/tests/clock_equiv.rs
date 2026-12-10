@@ -21,6 +21,7 @@ fn replay(path: &std::path::Path) -> (usize, i64) {
     let mut clock: Option<RevClock<MemDisk>> = None;
     let mut carried = MemDisk::default();
     let mut delivered_wrong = 0i64;
+    let mut prev_sn: Option<i64> = None;
     for (i, op) in ops.iter().enumerate() {
         let o = op.as_array().unwrap();
         let ctx = format!("{} op#{} {}", path.display(), i, o[0]);
@@ -29,6 +30,7 @@ fn replay(path: &std::path::Path) -> (usize, i64) {
                 // a restart keeps the durable side
                 if let Some(c) = clock.take() { carried = c.disk; }
                 let (t, wall, synced) = (o[1].as_i64().unwrap() * SEC, o[2].as_i64().unwrap() * SEC, o[3].as_bool().unwrap());
+                prev_sn = None;
                 let c = RevClock::start(std::mem::take(&mut carried), t, wall, synced);
                 snap_eq(&c, &o[4], &ctx);
                 clock = Some(c);
@@ -36,7 +38,14 @@ fn replay(path: &std::path::Path) -> (usize, i64) {
             "ticks" => {
                 let (t0, n, off, synced) = (o[1].as_i64().unwrap(), o[2].as_i64().unwrap(), o[3].as_i64().unwrap(), o[4].as_bool().unwrap());
                 let c = clock.as_mut().unwrap();
-                for k in 0..n { let t = t0 + 60 * k; c.tick(t * SEC, (t + off) * SEC, synced); }
+                for k in 0..n {
+                    let t = t0 + 60 * k; c.tick(t * SEC, (t + off) * SEC, synced);
+                    // I4: safe_now never decreases inside one process
+                    let sn = c.safe_now(t * SEC);
+                    if let Some(p) = prev_sn { assert!(sn >= p, "{ctx}: safe_now decreased {p} -> {sn}"); }
+                    prev_sn = Some(sn);
+                    assert_eq!(c.admission_open(), c.state != State::WaitSync, "{ctx}: admission");
+                }
                 snap_eq(c, &o[5], &ctx);
             }
             "revoke" => {

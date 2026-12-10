@@ -64,6 +64,8 @@ impl<D: Durable> RevClock<D> {
     }
     /// `safe_now` (I4: never moves down; only a restart re-anchors).
     pub fn safe_now(&self, t: i64) -> i64 { self.anchor.0 + (t - self.anchor.1) }
+    /// New A2 / host registration / C9 / INCOMING are admitted only once a synced `safe_now` exists (never the wall clock).
+    pub fn admission_open(&self) -> bool { self.state != State::WaitSync }
     pub fn hwm(&self) -> Option<i64> { self.disk.hwm() }
     pub fn mem_len(&self) -> usize { self.mem.len() }
 
@@ -74,10 +76,11 @@ impl<D: Durable> RevClock<D> {
             return;
         };
         if wall < hwm - MARGIN {
-            self.state = State::Back; self.push = false; self.reject_new = true; self.anchor = (hwm, t);
+            let keep = hwm.max(self.safe_now(t)); // I4: re-anchoring never lowers safe_now
+            self.state = State::Back; self.push = false; self.reject_new = true; self.anchor = (keep, t);
             return;
         }
-        self.anchor = (wall.max(hwm), t);
+        self.anchor = (wall.max(hwm).max(self.safe_now(t)), t); // I4
         self.state = State::Settling; self.push = true; self.reject_new = false;
         self.settle_end = t + if wall > hwm + RESTART_GAP { SETTLE_LONG } else { SETTLE_SHORT };
     }

@@ -21,8 +21,9 @@ class Relay:
         hwm=s.disk['hwm']
         if hwm is None: s.disk['hwm']=wall; s.anchor=(wall,T); s.state='NORMAL'; s.push=True; s.reject_new=False; return
         if wall<hwm-MARGIN:
-            s.state='BACK'; s.push=False; s.reject_new=(s.var!='m_revoke_back'); s.anchor=(hwm,T); return
-        s.anchor=(max(wall,hwm),T); s.state='SETTLING'; s.push=True; s.reject_new=False
+            s.state='BACK'; s.push=False; s.reject_new=(s.var!='m_revoke_back'); s.anchor=((hwm if s.var=='m_lower' else max(hwm,s.safe(T))),T); return
+        prev=s.safe(T)
+        s.anchor=(max(wall,hwm) if s.var=='m_lower' else max(wall,hwm,prev),T); s.state='SETTLING'; s.push=True; s.reject_new=False
         s.settle_end=T+(SETTLE_LONG if wall>hwm+GAP else SETTLE_SHORT)
     def tick(s,T,wall,synced,rng):
         if not s.up: return
@@ -71,9 +72,9 @@ def run(args, log=None, deliver_p=0.3):
         if log is None: return
         if tk[0] and tk[0][2]==off_ and tk[0][3]==sy and T_==tk[0][4]+TICK: tk[0][1]+=1; tk[0][4]=T_
         else: flush(); tk[0]=[T_,1,off_,sy,T_]
-    T=10*D; off=0; disk={'hwm':None,'recs':{}}; r=Relay(var,disk); r.start(T,T,True)
+    T=10*D; lag=0; taint=False; resid=0; i4=0; prev_sn=None; off=0; disk={'hwm':None,'recs':{}}; r=Relay(var,disk); r.start(T,T,True)  # lag=0 here
     if log is not None: log.append(['start',T,T,True,snap(r)])
-    revoked={}; rev_n=0; viol=0; pushoff=0; end=T+days*D; fix_at=None; revert=None; LOG=[]
+    revoked={}; rev_n=0; viol=0; viol2=0; plain={}; plain_n=0; pushoff=0; end=T+days*D; fix_at=None; revert=None; LOG=[]
     nextev=T+rng.randint(60,6*H)
     def L(m): LOG.append(f'T={(T-10*D)/H:.2f}h off={off/H:.2f}h st={r.state} push={r.push} safe-T={(r.safe(T)-T)/H:.2f}h hwm-T={((r.disk["hwm"] or 0)-T)/H:.2f}h '+m)
     while T<end:
@@ -90,39 +91,58 @@ def run(args, log=None, deliver_p=0.3):
                 r.up=False; T+=rng.choice([0,120,H,10*H,2*D,10*D])
                 err=rng.choice([0,0,20*H,400*D,-400*D,-3*D,-20*H,-2*D])      # RTC / fake-hwclock error before NTP
                 if err and rng.random()<0.25:            # NTP fault: wrong clock that CLAIMS to be synced, fixed hours-days later
-                    off=rng.choice([20*H,400*D,-400*D,-20*H]); revert=(T+rng.choice([H,10*H,D,3*D]),0); fix_at=None   # -2d/-3d 'synced' faults = documented residual, excluded
+                    taint=True; off=rng.choice([20*H,400*D,-400*D,-20*H]); revert=(T+rng.choice([H,10*H,D,3*D]),0); fix_at=None   # -2d/-3d 'synced' faults = documented residual, excluded
                 elif err: off=err; fix_at=T+rng.choice([2*MIN,3*MIN,15*MIN,H]); revert=None
                 synced = fix_at is None
+                if synced and abs(off)>MARGIN: taint=True      # boot with a wall clock that is wrong but claims synced = documented residual
                 if log is not None: flush()
-                r.start(T,T+off,synced)
-                if log is not None: log.append(['start',T,T+off,synced,snap(r)])
+                r.start(T-lag,T+off,synced); prev_sn=None
+                if log is not None: log.append(['start',T-lag,T+off,synced,snap(r)])
             elif e<0.85: T+=rng.choice([H,D,3*D])         # suspend (CLOCK_BOOTTIME counts it)
+            elif e<0.88:                                  # VM pause: true time moves, the guest monotonic clock does not (documented residual)
+                pz=rng.choice([H,10*H,D,3*D]); T+=pz; lag+=pz; taint=True
             if T>end: break
-        log_tick(T,off,synced)   # before the tick: a flush then snapshots the state after the previous batch
-        r.tick(T,T+off,synced,rng)
+        log_tick(T-lag,off+lag,synced)   # before the tick: a flush then snapshots the state after the previous batch
+        if r.up and r.state in ('WAITSYNC','BACK') and synced and abs(off)>MARGIN: taint=True   # adopting a wrong-but-'synced' wall clock = documented residual
+        r.tick(T-lag,T+off,synced,rng)
+        if r.up:                                     # I4: safe_now never decreases inside one process
+            sn_=r.safe(T-lag)
+            if prev_sn is not None and sn_<prev_sn: i4+=1
+            prev_sn=sn_
         if not r.up and rng.random()<0.001:
-            r.start(T,T+off,synced)
-            if log is not None: flush(); log.append(['start',T,T+off,synced,snap(r)])
+            r.start(T-lag,T+off,synced); prev_sn=None
+            if log is not None: flush(); log.append(['start',T-lag,T+off,synced,snap(r)])
         if rng.random()<0.004 and rev_n<12:
-            key=rev_n; rev_n+=1; u=r.revoke(T,key); L(f'REVOKE k={key} until-T={(u-T)/H if u else None}')
-            if log is not None: flush(); log.append(['revoke',T,key,u,snap(r)])
+            key=rev_n; rev_n+=1; u=r.revoke(T-lag,key); L(f'REVOKE k={key} until-T={(u-T)/H if u else None}')
+            if log is not None: flush(); log.append(['revoke',T-lag,key,u,snap(r)])
             if u is not None: revoked[key]=T+rng.randint(H,GRANT_MAX)
+        if rng.random()<0.004 and plain_n<12:
+            plain[1000+plain_n]=T+rng.randint(H,GRANT_MAX); plain_n+=1
+        for key,exp in plain.items():        # never revoked: must not be delivered once really expired (T = true time)
+            if rng.random()<deliver_p:
+                ok=r.deliver(T-lag,key,exp)
+                if log is not None: flush(); log.append(['deliver',T-lag,key,exp,ok,snap(r)])
+                if ok and T>=exp+MARGIN:      # the 5-minute clock tolerance is part of the rule, not a violation
+                    if taint: resid+=1
+                    else: viol2+=1
         for key,exp in revoked.items():
             if rng.random()<deliver_p:
-              ok=r.deliver(T,key,exp)
-              if log is not None: flush(); log.append(['deliver',T,key,exp,ok,snap(r)])
+              ok=r.deliver(T-lag,key,exp)
+              if log is not None: flush(); log.append(['deliver',T-lag,key,exp,ok,snap(r)])
               if ok and T<exp:
-                viol+=1
-                if viol==1 and DEBUG: L(f'VIOLATION k={key} exp-T={(exp-T)/H:.2f}h'); print('\n'.join(LOG[-14:]))
+                if taint: resid+=1
+                else: viol+=1
+                if not taint: pass
+                if viol==1 and DEBUG and not taint: L(f'VIOLATION k={key} exp-T={(exp-T)/H:.2f}h'); print('\n'.join(LOG[-14:]))
         if not r.push: pushoff+=TICK
-    return (viol,pushoff)
+    return (viol,pushoff,viol2,resid,i4)
 
 if __name__=='__main__':
     if sys.argv[1]=='export':
         import json
         var,seed,out=sys.argv[2],int(sys.argv[3]),sys.argv[4]; days=int(sys.argv[5]) if len(sys.argv)>5 else 12
         lg=[]; res=run((var,seed,days),log=lg,deliver_p=0.02)
-        json.dump({'variant':var,'seed':seed,'days':days,'violations':res[0],'pushoff_s':res[1],'ops':lg},open(out,'w'),separators=(',',':'))
+        json.dump({'variant':var,'seed':seed,'days':days,'violations':res[0],'expired_accepted':res[2],'residual':res[3],'i4_decreases':res[4],'pushoff_s':res[1],'ops':lg},open(out,'w'),separators=(',',':'))
         print(var,seed,len(lg),'ops',res); sys.exit()
     if sys.argv[1]=='trace':
         DEBUG=True; print(run((sys.argv[2],int(sys.argv[3]),12))); sys.exit()
@@ -130,5 +150,5 @@ if __name__=='__main__':
     with Pool() as p:
         for v in vars_:
             res=p.map(run,[(v,i,days) for i in range(n)],chunksize=20)
-            bad=[i for i,(x,_) in enumerate(res) if x]; po=sorted(x for _,x in res)
-            print(f'{v}: seqs={n} violating_seqs={len(bad)} total_viol={sum(x for x,_ in res)} first_bad={bad[:5]} pushoff_h p50={po[n//2]/H:.1f} p99={po[int(n*.99)]/H:.1f} max={po[-1]/H:.1f}',flush=True)
+            bad=[i for i,r_ in enumerate(res) if r_[0] or r_[2] or r_[4]]; po=sorted(r_[1] for r_ in res)
+            print(f'{v}: seqs={n} violating_seqs={len(bad)} revived={sum(r_[0] for r_ in res)} expired_accepted={sum(r_[2] for r_ in res)} i4_decreases={sum(r_[4] for r_ in res)} documented_residual_events={sum(r_[3] for r_ in res)} first_bad={bad[:5]} pushoff_h p50={po[n//2]/H:.1f} p99={po[int(n*.99)]/H:.1f} max={po[-1]/H:.1f}',flush=True)

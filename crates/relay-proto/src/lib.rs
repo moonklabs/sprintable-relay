@@ -58,7 +58,7 @@ pub fn sign_input(label: &[u8], parts: &[&[u8]]) -> Vec<u8> {
 
 // ---- keys and signatures (ECDSA P-256 / SHA-256, raw r||s, low-s only) -----------------------
 pub fn pub_raw(sk: &SigningKey) -> [u8; 65] {
-    let pt = sk.verifying_key().to_encoded_point(false);
+    let pt = sk.verifying_key().to_sec1_point(false);
     let mut out = [0u8; 65];
     out.copy_from_slice(pt.as_bytes());
     out
@@ -67,7 +67,7 @@ pub fn pub_raw(sk: &SigningKey) -> [u8; 65] {
 /// Deterministic (RFC 6979) signature, normalised to low-s.
 pub fn sign_low_s(sk: &SigningKey, msg: &[u8]) -> [u8; 64] {
     let sig: Signature = sk.sign(msg);
-    let sig = sig.normalize_s().unwrap_or(sig);
+    let sig = sig.normalize_s();
     sig.to_bytes().into()
 }
 
@@ -81,7 +81,7 @@ pub fn high_s_twin(sig: &[u8; 64]) -> [u8; 64] {
 }
 
 pub fn is_low_s(sig: &[u8; 64]) -> bool {
-    match Signature::from_slice(sig) { Ok(s) => s.normalize_s().is_none(), Err(_) => false }
+    match Signature::from_slice(sig) { Ok(s) => s.normalize_s() == s, Err(_) => false }
 }
 
 /// Verify raw signature: rejects off-curve points, r/s out of range, and high-s.
@@ -89,7 +89,7 @@ pub fn verify_low_s(pub65: &[u8; 65], msg: &[u8], sig: &[u8; 64]) -> Result<(), 
     if pub65[0] != 0x04 { return Err(Reject::RefusedAuth); }
     let vk = VerifyingKey::from_sec1_bytes(pub65).map_err(|_| Reject::RefusedAuth)?;
     let s = Signature::from_slice(sig).map_err(|_| Reject::RefusedAuth)?;
-    if s.normalize_s().is_some() { return Err(Reject::RefusedAuth); }
+    if s.normalize_s() != s { return Err(Reject::RefusedAuth); }
     let digest = sha256(&[msg]);
     vk.verify_prehash(&digest, &s).map_err(|_| Reject::RefusedAuth)
 }
