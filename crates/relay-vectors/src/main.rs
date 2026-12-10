@@ -20,7 +20,7 @@ fn nonce(tag: &str) -> [u8; 32] { sha256(&[b"relay-v1 test-vector nonce / ", tag
 fn id16(tag: &str) -> [u8; 16] { sha256(&[b"relay-v1 test-vector id16 / ", tag.as_bytes()])[..16].try_into().unwrap() }
 fn key_json(sk: &SigningKey) -> Value {
     let p = pub_raw(sk);
-    json!({ "private_hex": h(&sk.to_bytes()), "pub_raw": h(&p), "host_id_or_app_key_hash": h(&sha256(&[&p])) })
+    json!({ "private_hex": h(&sk.to_bytes()), "pub_raw": h(&p), "subject_digest": h(&sha256(&[&p])) })
 }
 
 const NOW: u64 = 1_800_000_000_000; // fixed "relay clock"
@@ -248,17 +248,17 @@ fn main() {
             "a1": { "hex": h(&m_a1), "nonce": h(&n_a1) },
             "token_general": { "hex": h(&tok_general.encode()), "sign_input_hex": h(&token_sign_input(VER, &ph, &akh, nbf, exp_general, &aud)), "sha256": h(&sha256(&[&tok_general.encode()])), "body_hash": h(&tok_general.body_hash()) },
             "token_pairing": { "hex": h(&tok_pairing.encode()), "sign_input_hex": h(&token_sign_input(VER, &ph, &[0u8; 32], nbf, exp_pairing, &aud)), "sha256": h(&sha256(&[&tok_pairing.encode()])), "body_hash": h(&tok_pairing.body_hash()) },
-            "a2_general": { "hex": h(&a2_general), "len": a2_general.len(), "sha256_token": h(&sha256(&[&tok_general.encode()])), "sign_input_hex": h(&app_sign_input(&aud, &n_a1, &tok_general.encode(), &hid)) },
-            "a2_pairing": { "hex": h(&a2_pairing), "len": a2_pairing.len(), "sha256_token": h(&sha256(&[&tok_pairing.encode()])), "sign_input_hex": h(&app_sign_input(&aud, &n_a1, &tok_pairing.encode(), &hid)) },
+            "a2_general": { "hex": h(&a2_general), "len": a2_general.len(), "sha256_of_ticket": h(&sha256(&[&tok_general.encode()])), "sign_input_hex": h(&app_sign_input(&aud, &n_a1, &tok_general.encode(), &hid)) },
+            "a2_pairing": { "hex": h(&a2_pairing), "len": a2_pairing.len(), "sha256_of_ticket": h(&sha256(&[&tok_pairing.encode()])), "sign_input_hex": h(&app_sign_input(&aud, &n_a1, &tok_pairing.encode(), &hid)) },
             "claim_frame": { "hex": h(&claim), "sign_input_hex": h(&claim_sign_input(&aud, &conn_id, &cap)) },
             "grant": { "hex": h(&grant), "len": grant.len(), "push_token_len": push_token.len() },
             "push_request": { "hex": h(&push_req), "len": push_req.len() },
-            "prevoke": { "hex": h(&prevoke), "len": prevoke.len(), "pow_nonce": rp, "rpow_hash_hex": h(&rpow_hash(&aud, &pa, rp)), "key16": h(&akh[..16]) }
+            "prevoke": { "hex": h(&prevoke), "len": prevoke.len(), "pow_nonce": rp, "rpow_hash_hex": h(&rpow_hash(&aud, &pa, rp)), "app_digest16": h(&akh[..16]) }
         },
         "negative": neg,
         "authority": auth_json,
         "first_message": first, "c6_until": c6_cases, "scenarios": scenarios,
-        "app_key_hash_2": h(&akh2)
+        "app2_pub_digest": h(&akh2)
     });
     println!("{}", serde_json::to_string_pretty(&out).unwrap());
 }
