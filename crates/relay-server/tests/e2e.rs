@@ -377,3 +377,50 @@ async fn a_pipe_that_exceeds_its_byte_bucket_is_closed() {
     app2.ws.send(Message::binary(vec![0u8; 9_000])).await.unwrap();
     assert_eq!(next_bin(&mut data2).await.unwrap().len(), 9_000, "downstream traffic did not use up the upstream bucket");
 }
+
+#[tokio::test]
+async fn the_stored_first_message_counts_against_the_byte_bucket() {
+    let (r, addr) = start(|c| { c.pipe_rate_bytes_per_s = 1; c.pipe_burst_bytes = 200; }).await;
+    let mut host = register(addr, "h1").await;
+    let mut app = app_connect(addr, &host, "a1").await;
+    let c4 = next_bin(&mut host.ws).await.unwrap();
+    app.ws.send(Message::binary(vec![7u8; 125])).await.unwrap(); // first message, stored until the host arrives
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut data = host_claim(addr, &host, &c4).await;
+    assert_eq!(next_bin(&mut data).await.unwrap().len(), 125);
+    app.ws.send(Message::binary(vec![0u8; 100])).await.unwrap(); // 125 + 100 > 200: the bucket is empty
+    assert!(closes_within(&mut data, Duration::from_secs(2)).await.is_some());
+    assert_eq!(r.metrics.pipes_throttled.load(std::sync::atomic::Ordering::Relaxed), 1);
+    // and a first message larger than the whole burst never gets through
+    let (r2, addr2) = start(|c| { c.pipe_rate_bytes_per_s = 1; c.pipe_burst_bytes = 100; }).await;
+    let mut host = register(addr2, "h1").await;
+    let mut app = app_connect(addr2, &host, "a1").await;
+    let c4 = next_bin(&mut host.ws).await.unwrap();
+    app.ws.send(Message::binary(vec![7u8; 125])).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut data = host_claim(addr2, &host, &c4).await;
+    assert!(closes_within(&mut data, Duration::from_secs(2)).await.is_some());
+    assert_eq!(r2.metrics.pipes_throttled.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn a_pipe_closes_when_its_token_ends() {
+    let (_r, addr) = start(|c| c.tick = Duration::from_millis(100)).await;
+    let mut host = register(addr, "h1").await;
+    let sk_app = key("a1"); let pub_a = p::pub_raw(&sk_app); let akh = p::app_key_hash(&pub_a);
+    let aud = p::aud_hash(AUTH); let host_id = p::host_id(&p::pub_raw(&host.sk));
+    let mut ws = connect(addr, &format!("/r/v1/a/{}", hex::encode(host_id))).await.unwrap();
+    let a1 = next_bin(&mut ws).await.unwrap();
+    let nonce: [u8; 32] = a1[2..34].try_into().unwrap(); let now = u64::from_be_bytes(a1[34..42].try_into().unwrap());
+    // valid for the one-hour minimum span, but it ends 700 ms from now
+    let tok = p::make_token(&host.sk, &akh, now - 3_600_000, now + 700, &aud).encode();
+    let sig = p::sign_low_s(&sk_app, &p::app_sign_input(&aud, &nonce, &tok, &host_id));
+    ws.send(Message::binary(p::a2(&tok, &pub_a, &sig))).await.unwrap();
+    let c4 = next_bin(&mut host.ws).await.unwrap();
+    let mut data = host_claim(addr, &host, &c4).await;
+    data.send(Message::binary(vec![1u8])).await.unwrap();
+    assert_eq!(next_bin(&mut ws).await.unwrap(), vec![1]);
+    let t = closes_within(&mut ws, Duration::from_secs(3)).await.expect("closed at token end");
+    assert!(t < Duration::from_millis(1500), "{t:?}");
+    assert!(closes_within(&mut data, Duration::from_secs(2)).await.is_some());
+}

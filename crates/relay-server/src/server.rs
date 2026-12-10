@@ -45,6 +45,8 @@ pub struct Config {
     pub upgrades_per_min: usize,
     /// distinct addresses the per-minute upgrade table may hold (one /32-/16 block may use 5 % of it, one /24-/48 at most 256)
     pub upgrade_table_keys: usize,
+    /// how often per-host timers run (token end closes pipes; spec: a pipe ends when its token does)
+    pub tick: Duration,
     pub pipe_rate_bytes_per_s: u64,
     pub pipe_burst_bytes: u64,
 }
@@ -53,7 +55,7 @@ impl Config {
         Config { aud, max_token_ttl_s: 2_592_000, max_pipes: 8, pow_bits: 0, max_hosts: 100_000, first_msg_lens: vec![125, 51],
             head_wait: Duration::from_secs(5), c2_wait: Duration::from_secs(5), c8_wait: Duration::from_secs(5), a2_wait: Duration::from_secs(3),
             claim_wait: Duration::from_secs(5), refusal_delay: Duration::from_millis(300), half_open: Duration::from_secs(15),
-            idle: Duration::from_secs(60), max_pipe_life: Duration::from_secs(24 * 3600), preauth: PreLimits::default(), upgrades_per_min: 60, upgrade_table_keys: 200_000, pipe_rate_bytes_per_s: 2 * 1024 * 1024, pipe_burst_bytes: 8 * 1024 * 1024 }
+            idle: Duration::from_secs(60), max_pipe_life: Duration::from_secs(24 * 3600), preauth: PreLimits::default(), upgrades_per_min: 60, upgrade_table_keys: 200_000, tick: Duration::from_secs(1), pipe_rate_bytes_per_s: 2 * 1024 * 1024, pipe_burst_bytes: 8 * 1024 * 1024 }
     }
 }
 
@@ -110,7 +112,32 @@ fn hex16(s: &str) -> Option<[u8; 16]> { let v = hex::decode(s).ok()?; v.try_into
 
 impl Relay {
     pub fn new(cfg: Config, wall_now_ms: u64) -> Arc<Relay> {
-        Arc::new(Relay { preauth: Mutex::new(Preauth::new(cfg.preauth)), upgrades: Mutex::new(WindowLimiter::new(cfg.upgrades_per_min, 60_000, Caps::with_share(cfg.upgrade_table_keys, 5))), cfg, hosts: Mutex::new(HashMap::new()), conns: Mutex::new(HashMap::new()), start: Instant::now(), wall0_ms: wall_now_ms, metrics: Metrics::default() })
+        let r = Arc::new(Relay { preauth: Mutex::new(Preauth::new(cfg.preauth)), upgrades: Mutex::new(WindowLimiter::new(cfg.upgrades_per_min, 60_000, Caps::with_share(cfg.upgrade_table_keys, 5))), cfg, hosts: Mutex::new(HashMap::new()), conns: Mutex::new(HashMap::new()), start: Instant::now(), wall0_ms: wall_now_ms, metrics: Metrics::default() });
+        if tokio::runtime::Handle::try_current().is_ok() { Relay::spawn_housekeeping(&r); }
+        r
+    }
+
+    /// Timers that must not run inside a request: draining the upgrade table in small slices, and per-host expiry
+    /// (a pipe closes when its token ends). Holds only a weak reference, so it stops when the relay is dropped.
+    fn spawn_housekeeping(r: &Arc<Relay>) {
+        let weak = Arc::downgrade(r);
+        tokio::spawn(async move {
+            let mut last_hosts = Instant::now();
+            loop {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let Some(me) = weak.upgrade() else { return };
+                me.upgrades.lock().unwrap().maintain(me.mono_ms(), 20_000);
+                if last_hosts.elapsed() >= me.cfg.tick {
+                    last_hosts = Instant::now();
+                    let hosts: Vec<_> = me.hosts.lock().unwrap().values().cloned().collect();
+                    for h in hosts {
+                        let mut g = h.lock().unwrap();
+                        let ids = g.entry.tick(me.mono_ms());
+                        Self::signal(&mut g, &ids);
+                    }
+                }
+            }
+        });
     }
     /// stand-in for `safe_now`: wall time at start plus monotonic elapsed (the durable revocation clock replaces this).
     pub fn now_ms(&self) -> u64 { self.wall0_ms + self.start.elapsed().as_millis() as u64 }
@@ -282,8 +309,7 @@ impl Relay {
         };
         let Some(mut host_ws) = host_ws else { self.drop_slot(&host, &g); close_normal(&mut ws).await; return; };
         self.metrics.pipes_open.fetch_add(1, Ordering::Relaxed);
-        if let Some(f) = first { if host_ws.send(Message::binary(f)).await.is_err() { self.metrics.pipes_open.fetch_sub(1, Ordering::Relaxed); self.drop_slot(&host, &g); return; } }
-        self.pipe(&mut ws, &mut host_ws, &mut close_rx).await;
+        self.pipe(&mut ws, &mut host_ws, &mut close_rx, first).await;
         self.metrics.pipes_open.fetch_sub(1, Ordering::Relaxed);
         self.drop_slot(&host, &g);
         close_normal(&mut ws).await; close_normal(&mut host_ws).await;
@@ -337,7 +363,7 @@ impl Relay {
     }
 
     // ---- pipe ----------------------------------------------------------------------------------------
-    async fn pipe(&self, a: &mut Ws, h: &mut Ws, close_rx: &mut watch::Receiver<bool>) {
+    async fn pipe(&self, a: &mut Ws, h: &mut Ws, close_rx: &mut watch::Receiver<bool>, first: Option<Vec<u8>>) {
         let last = Arc::new(AtomicU64::new(self.mono_ms()));
         let life = tokio::time::sleep(self.cfg.max_pipe_life);
         tokio::pin!(life);
@@ -345,6 +371,11 @@ impl Relay {
         let (rate, burst) = (self.cfg.pipe_rate_bytes_per_s, self.cfg.pipe_burst_bytes);
         let mut up = TokenBucket::new(rate, burst, self.mono_ms());
         let mut down = TokenBucket::new(rate, burst, self.mono_ms());
+        // the stored first message counts against the upstream bucket like every other message
+        if let Some(f) = first {
+            if !up.take(self.mono_ms(), f.len() as u64) { self.metrics.pipes_throttled.fetch_add(1, Ordering::Relaxed); return; }
+            if h.send(Message::binary(f)).await.is_err() { return; }
+        }
         loop {
             let deadline = tokio::time::Instant::now() + idle.saturating_sub(Duration::from_millis(self.mono_ms().saturating_sub(last.load(Ordering::Relaxed))));
             tokio::select! {
