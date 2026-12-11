@@ -331,7 +331,9 @@ fn a_time_whose_year_has_not_four_digits_is_refused_not_written_under_a_name_tha
     assert_eq!(day_name_checked(253_402_300_799_999).as_deref(), Some("99991231"));
     assert_eq!(day_name_checked(253_402_300_800_000), None); // 10000-01-01
     assert_eq!(day_name_checked(-62_135_596_800_000).as_deref(), Some("00010101"));
-    assert_eq!(day_name_checked(-62_135_596_800_001), None); // year 0
+    assert_eq!(day_name_checked(-62_135_596_800_001).as_deref(), Some("00001231")); // year 0 is a valid four-digit year
+    assert_eq!(day_name_checked(-62_167_219_200_000).as_deref(), Some("00000101"));
+    assert_eq!(day_name_checked(-62_167_219_200_001), None); // year -1
     f.set_hwm(T0);
     assert!(!f.put(5, 1, 253_402_300_800_000), "refused");
     assert!(f.failed().is_none(), "a time that cannot be named is a refusal, not a failed disk");
@@ -486,4 +488,17 @@ fn a_folder_owned_by_someone_else_is_refused() {
     let r = FileDisk::open_with(&d.0, Limits { owner_uid: Some(mine.wrapping_add(1)), ..Limits::new(80_000_000) });
     assert!(matches!(r, Err(OpenError::UnsafeDir(_))), "a folder owned by another user was accepted");
     assert!(FileDisk::open_with(&d.0, Limits { owner_uid: Some(mine), ..Limits::new(80_000_000) }).is_ok());
+}
+
+#[test]
+fn a_file_that_looks_like_a_revocation_file_but_has_a_name_that_cannot_be_read_back_stops_the_open() {
+    // round 2 HIGH: `revoke-100000101.bin` (written by an earlier build for a year after 9999) was ignored and its keys came back.
+    let d = Dir::new();
+    { let mut f = open(&d); f.set_hwm(T0); assert!(f.put(7, T0 + REV_LIFE, T0)); }
+    for bad in ["revoke-100000101.bin", "revoke-2027011.bin", "revoke-20270101.bin.old", "revoke-abcdefgh.bin"] {
+        std::fs::write(d.0.join(bad), b"x").unwrap();
+        assert!(matches!(FileDisk::open(&d.0, 80_000_000), Err(OpenError::BadName(_))), "{bad} was skipped");
+        std::fs::remove_file(d.0.join(bad)).unwrap();
+    }
+    assert!(FileDisk::open(&d.0, 80_000_000).is_ok());
 }
