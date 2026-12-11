@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -33,6 +33,8 @@ pub const REC: usize = 32;
 const HWM_MAGIC: [u8; 8] = *b"SPHW\0\0\0\x01";
 const HWM_LEN: usize = 24;
 const DAY_MS: i64 = 86_400_000;
+/// The table limit of spec section 5: at this many distinct keys new revocations are refused (503); existing ones stay.
+pub const MAX_ENTRIES: usize = 1_000_000;
 
 #[derive(Debug)]
 pub enum OpenError {
@@ -44,6 +46,12 @@ pub enum OpenError {
     BadHwm(String),
     /// revocation files exist but `clock.hwm` does not: the clock cannot be trusted
     MissingHwm,
+    /// the directory can be changed by someone else (group/other writable, or owned by another user)
+    UnsafeDir(String),
+    /// a revocation file is not a plain file (a link, a folder)
+    NotRegular(String),
+    /// more distinct keys on disk than the table limit: starting would exceed the memory budget
+    TooManyEntries(usize),
 }
 impl std::fmt::Display for OpenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -54,6 +62,9 @@ impl std::fmt::Display for OpenError {
             OpenError::BadRecord { file, index } => write!(f, "revocation file {file}: record {index} fails its integrity check"),
             OpenError::BadHwm(m) => write!(f, "clock.hwm: {m}"),
             OpenError::MissingHwm => write!(f, "revocation files exist but clock.hwm is missing"),
+            OpenError::UnsafeDir(m) => write!(f, "revocation directory is not private: {m}"),
+            OpenError::NotRegular(n) => write!(f, "revocation file {n} is not a plain file"),
+            OpenError::TooManyEntries(n) => write!(f, "{n} revoked keys on disk, more than the table limit {MAX_ENTRIES}"),
         }
     }
 }
@@ -99,8 +110,11 @@ pub struct FileDisk {
     files: BTreeMap<String, FileState>,
     idx: HashMap<Key, i64>,
     hwm: Option<i64>,
+    /// the newest mark we meant to write; a retry writes this, never an older value
+    want_hwm: Option<i64>,
     failed: Option<&'static str>,
     max_bytes: u64,
+    max_entries: usize,
     total: u64,
     faults: Faults,
 }
@@ -131,16 +145,21 @@ fn decode_hwm(b: &[u8]) -> Result<i64, String> {
     Ok(i64::from_be_bytes(b[8..16].try_into().unwrap()))
 }
 
-/// `YYYYMMDD` of the UTC day that contains `ms` (days-from-civil inverse; no calendar crate).
-pub fn day_name(ms: i64) -> String {
+/// (year, month, day) of the UTC day that contains `ms` (days-from-civil inverse; no calendar crate).
+fn civil(ms: i64) -> (i64, i64, i64) {
     let z = ms.div_euclid(DAY_MS) + 719_468;
     let era = z.div_euclid(146_097); let doe = z.rem_euclid(146_097);
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
     let y = yoe + era * 400; let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153; let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 }; let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}{m:02}{d:02}")
+    (y, m, d)
 }
+/// `YYYYMMDD` of the UTC day that contains `ms`.
+pub fn day_name(ms: i64) -> String { let (y, m, d) = civil(ms); format!("{y:04}{m:02}{d:02}") }
+/// The same, but only when the year has four digits (0001..=9999): a file name must be exactly eight digits to be read back after a
+/// restart, so a later time cannot be written at all.
+pub fn day_name_checked(ms: i64) -> Option<String> { let (y, _, _) = civil(ms); (1..=9999).contains(&y).then(|| day_name(ms)) }
 /// milliseconds at the end of the day named `YYYYMMDD`
 fn day_end_ms(name: &str) -> Option<i64> {
     let (y, m, d): (i64, i64, i64) = (name.get(..4)?.parse().ok()?, name.get(4..6)?.parse().ok()?, name.get(6..8)?.parse().ok()?);
@@ -159,8 +178,17 @@ fn sync_dir(dir: &Path) -> io::Result<()> { File::open(dir)?.sync_all() }
 
 impl FileDisk {
     /// Opens (and recovers) the directory; creates it (mode 0700) when it does not exist.
-    pub fn open(dir: &Path, max_bytes: u64) -> Result<FileDisk, OpenError> {
+    pub fn open(dir: &Path, max_bytes: u64) -> Result<FileDisk, OpenError> { Self::open_with_limits(dir, max_bytes, MAX_ENTRIES) }
+
+    /// `open` with the table limit given (tests use a small one).
+    pub fn open_with_limits(dir: &Path, max_bytes: u64, max_entries: usize) -> Result<FileDisk, OpenError> {
         if !dir.exists() { fs::create_dir_all(dir)?; fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?; }
+        // Anyone who can add or delete files here can make a revoked key deliverable again after a restart: the folder must be ours alone.
+        let md = fs::metadata(dir)?;
+        if !md.is_dir() { return Err(OpenError::UnsafeDir("not a directory".into())); }
+        if md.mode() & 0o022 != 0 { return Err(OpenError::UnsafeDir(format!("mode {:o} lets group or others change it", md.mode() & 0o777))); }
+        // SAFETY: geteuid has no arguments and cannot fail.
+        if md.uid() != unsafe { libc::geteuid() } { return Err(OpenError::UnsafeDir("owned by another user".into())); }
         let lock = OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(dir.join(".lock"))?;
         // SAFETY: a valid open file descriptor and a plain flock request.
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
@@ -173,7 +201,17 @@ impl FileDisk {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(OpenError::BadHwm(format!("unreadable: {e}"))),
         };
-        let mut names: Vec<String> = fs::read_dir(dir)?.filter_map(|e| e.ok()).filter_map(|e| e.file_name().into_string().ok()).filter(|n| day_of(n).is_some()).collect();
+        // an entry that cannot be listed is an error, not "no file": a skipped revocation file would revive its keys
+        let mut names: Vec<String> = Vec::new();
+        for e in fs::read_dir(dir)? {
+            let e = e?;
+            if let Ok(n) = e.file_name().into_string() {
+                if day_of(&n).is_some() {
+                    if !fs::symlink_metadata(e.path())?.file_type().is_file() { return Err(OpenError::NotRegular(n)); }
+                    names.push(n);
+                }
+            }
+        }
         names.sort();
         if hwm.is_none() && !names.is_empty() { return Err(OpenError::MissingHwm); }
         let (mut files, mut idx, mut total) = (BTreeMap::new(), HashMap::new(), 0u64);
@@ -197,11 +235,12 @@ impl FileDisk {
             }
             let new_len = (8 + good * REC) as u64;
             if new_len != b.len() as u64 { let f = OpenOptions::new().write(true).open(&path)?; f.set_len(new_len)?; f.sync_all()?; }
-            if max_until == i64::MIN { max_until = day_of(&n).and_then(day_end_ms).unwrap_or(i64::MAX) + REV_LIFE; }
+            if max_until == i64::MIN { max_until = day_of(&n).and_then(day_end_ms).unwrap_or(i64::MAX).saturating_add(REV_LIFE); }
             total += new_len;
             files.insert(day_of(&n).unwrap().to_string(), FileState { len: new_len, max_until, dirty: false });
         }
-        Ok(FileDisk { dir: dir.to_path_buf(), _lock: lock, files, idx, hwm, failed: None, max_bytes, total, faults: Faults::default() })
+        if idx.len() > max_entries { return Err(OpenError::TooManyEntries(idx.len())); }
+        Ok(FileDisk { dir: dir.to_path_buf(), _lock: lock, files, idx, hwm, want_hwm: hwm, failed: None, max_bytes, max_entries, total, faults: Faults::default() })
     }
 
     pub fn total_bytes(&self) -> u64 { self.total }
@@ -229,7 +268,12 @@ impl FileDisk {
             let r = self.faults.write(Step::HeaderWrite, &mut f, &HEADER);
             if r.is_err() { self.files.insert(day.to_string(), FileState { len: 0, max_until: i64::MIN, dirty: true }); return Err(Step::HeaderWrite); }
             self.faults.sync(Step::HeaderSync, &f, false).map_err(|_| { self.files.insert(day.to_string(), FileState { len: 0, max_until: i64::MIN, dirty: true }); Step::HeaderSync })?;
-            self.faults.sync_dir(Step::DirSync, &self.dir).map_err(|_| { self.files.insert(day.to_string(), FileState { len: 8, max_until: i64::MIN, dirty: false }); Step::DirSync })?;
+            if self.faults.sync_dir(Step::DirSync, &self.dir).is_err() {
+                // the file and its header exist (only the directory entry is not known to be durable): it counts against the cap
+                self.total += HEADER.len() as u64;
+                self.files.insert(day.to_string(), FileState { len: 8, max_until: i64::MIN, dirty: false });
+                return Err(Step::DirSync);
+            }
             self.total += HEADER.len() as u64;
             self.files.insert(day.to_string(), FileState { len: 8, max_until: i64::MIN, dirty: false });
         }
@@ -267,13 +311,16 @@ impl FileDisk {
 impl Durable for FileDisk {
     fn hwm(&self) -> Option<i64> { self.hwm }
     fn set_hwm(&mut self, v: i64) {
+        let v = self.want_hwm.map_or(v, |w| w.max(v)); // the mark never goes down, not even through a retry
+        self.want_hwm = Some(v);
         if self.failed.is_some() || self.hwm == Some(v) { return; }
         match self.write_hwm(v) { Ok(()) => self.hwm = Some(v), Err(s) => { self.fail(s); } }
     }
     fn records(&self) -> Vec<(Key, i64)> { self.idx.iter().map(|(k, u)| (*k, *u)).collect() }
     fn put(&mut self, key: Key, until: i64, now: i64) -> bool {
         if self.failed.is_some() { return false; }
-        let day = day_name(now);
+        let Some(day) = day_name_checked(now) else { return false }; // a year outside 0001..9999 cannot be named: refuse, the disk has not failed
+        if self.idx.len() >= self.max_entries && !self.idx.contains_key(&key) { return false; } // table full: new revocation refused, existing stay
         let need = REC as u64 + if self.files.contains_key(&day) { 0 } else { HEADER.len() as u64 };
         if self.total + need > self.max_bytes { return false; } // full: the new revocation is refused, the disk has not failed
         match self.append(&day, &encode(key, until)) {
@@ -285,7 +332,7 @@ impl Durable for FileDisk {
             Err(s) => self.fail(s),
         }
     }
-    fn put_plain(&mut self, key: Key, until: i64) { let _ = self.put(key, until, until - REV_LIFE); }
+    fn put_plain(&mut self, key: Key, until: i64) { let _ = self.put(key, until, until.saturating_sub(REV_LIFE)); }
     /// The record leaves the memory index only: files are deleted whole by `collect`.
     fn remove(&mut self, key: Key) { self.idx.remove(&key); }
     fn get(&self, key: Key) -> Option<i64> { self.idx.get(&key).copied() }
@@ -317,7 +364,11 @@ impl Durable for FileDisk {
             st.dirty = false;
         }
         if sync_dir(&self.dir).is_err() { return; }
-        if let Some(h) = self.hwm { if self.write_hwm(h).is_err() { return; } }
+        if let Some(h) = self.want_hwm {
+            // the mark we meant to write (a rename may have gone through while its directory sync failed): write that, never the old one
+            if self.write_hwm(h).is_err() { return; }
+            self.hwm = Some(h);
+        }
         self.failed = None;
     }
 }
