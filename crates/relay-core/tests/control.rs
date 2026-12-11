@@ -149,3 +149,63 @@ fn text_frame_closes() {
     assert_eq!(s.on_bad_frame().close, Some(CloseKind::Silent));
     assert_eq!(s.phase(), Phase::Closed);
 }
+
+#[test]
+fn c2_is_split_into_a_cheap_check_and_a_signature_job() {
+    let (mut s, nonce) = session(8);
+    let mut ok = |_: &[u8; 32]| Admit::Ok;
+    let c2 = c2_for(&key("h"), &nonce, 8);
+    let job = match s.begin_c2(&c2, &mut ctx(8, &mut ok)) { C2Pre::Verify(j) => j, C2Pre::Done(_) => panic!("a good C2 needs the signature job") };
+    assert_eq!(s.phase(), Phase::VerifyingC2, "nothing registered yet: the signature has not been checked");
+    // anything that arrives while the signature is out is a protocol violation
+    let st = s.on_binary(&p::c8(0), &mut ctx(8, &mut ok));
+    assert_eq!(st.close, Some(CloseKind::Silent)); assert_eq!(s.phase(), Phase::Closed);
+    // a late result for a closed session registers nothing
+    let st = s.finish_c2(job.run(), &mut ctx(8, &mut ok));
+    assert!(st.events.is_empty() && st.send.is_empty());
+}
+
+#[test]
+fn a_failed_pow_or_a_malformed_c2_yields_no_job() {
+    let (mut s, nonce) = session(10);
+    let mut ok = |_: &[u8; 32]| Admit::Ok;
+    let sk = key("h"); let pub_h = p::pub_raw(&sk);
+    let bad_pow = (0u64..).find(|n| p::leading_zero_bits(&p::reg_pow_hash(&nonce, &pub_h, *n)) < 10).unwrap();
+    let sig = p::sign_low_s(&sk, &p::reg_sign_input(&aud(), &nonce, &pub_h, NOW));
+    match s.begin_c2(&p::c2(&pub_h, &sig, bad_pow), &mut ctx(10, &mut ok)) {
+        C2Pre::Done(st) => assert_eq!(st.send, vec![p::c7(2, 0)]),
+        C2Pre::Verify(_) => panic!("a failed pow must not produce signature work"),
+    }
+    let (mut s2, _) = session(10);
+    match s2.begin_c2(&[2u8; 100], &mut ctx(10, &mut ok)) { C2Pre::Done(st) => assert_eq!(st.close, Some(CloseKind::Silent)), C2Pre::Verify(_) => panic!("malformed") }
+    // begin_c2 outside AwaitC2 closes
+    let (mut s3, n3) = session(8);
+    let c = c2_for(&key("h"), &n3, 8);
+    let _ = s3.on_binary(&c, &mut ctx(8, &mut ok));
+    match s3.begin_c2(&c, &mut ctx(8, &mut ok)) { C2Pre::Done(st) => assert_eq!(st.close, Some(CloseKind::Silent)), C2Pre::Verify(_) => panic!("second C2") }
+}
+
+#[test]
+fn a_pool_refusal_and_a_bad_signature_look_the_same() {
+    let (mut s, nonce) = session(8);
+    let mut ok = |_: &[u8; 32]| Admit::Ok;
+    let C2Pre::Verify(_job) = s.begin_c2(&c2_for(&key("h"), &nonce, 8), &mut ctx(8, &mut ok)) else { panic!() };
+    let full = s.c2_pool_full();
+    let (mut s2, n2) = session(8);
+    let sk = key("h"); let pub_h = p::pub_raw(&sk);
+    let sig = p::sign_low_s(&key("other"), &p::reg_sign_input(&aud(), &n2, &pub_h, NOW));
+    let bad = s2.on_binary(&p::c2(&pub_h, &sig, p::solve_reg_pow(&n2, &pub_h, 8)), &mut ctx(8, &mut ok));
+    assert_eq!((full.send, full.close, full.events.len()), (bad.send, bad.close, bad.events.len()));
+}
+
+#[test]
+fn the_pow_step_is_read_again_when_the_signature_result_arrives() {
+    // the socket was given 8 bits; while its signature was out the step table rose to 12: C7 reason 2, capacity not consulted, nothing registered
+    let (mut s, nonce) = session(8);
+    let mut ok = |_: &[u8; 32]| Admit::Ok;
+    let C2Pre::Verify(job) = s.begin_c2(&c2_for(&key("h"), &nonce, 8), &mut ctx(8, &mut ok)) else { panic!() };
+    let mut never = |_: &[u8; 32]| panic!("capacity must not be consulted");
+    let st = s.finish_c2(job.run(), &mut ctx(12, &mut never));
+    assert_eq!(st.send, vec![p::c7(2, 0)]); assert_eq!(st.close, Some(CloseKind::AfterFloor));
+    assert!(st.events.is_empty()); assert_eq!(s.phase(), Phase::Closed);
+}
