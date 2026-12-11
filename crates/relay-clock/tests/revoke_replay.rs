@@ -8,10 +8,10 @@ struct Counting { inner: MemDisk, puts: Rc<Cell<u32>> }
 impl Durable for Counting {
     fn hwm(&self) -> Option<i64> { self.inner.hwm() }
     fn set_hwm(&mut self, v: i64) { self.inner.set_hwm(v) }
-    fn records(&self) -> Vec<(u64, i64)> { self.inner.records() }
-    fn put(&mut self, k: u64, u: i64) { self.puts.set(self.puts.get() + 1); self.inner.put(k, u) }
-    fn remove(&mut self, k: u64) { self.inner.remove(k) }
-    fn get(&self, k: u64) -> Option<i64> { self.inner.get(k) }
+    fn records(&self) -> Vec<(u128, i64)> { self.inner.records() }
+    fn put_plain(&mut self, k: u128, u: i64) { self.puts.set(self.puts.get() + 1); self.inner.put_plain(k, u) }
+    fn remove(&mut self, k: u128) { self.inner.remove(k) }
+    fn get(&self, k: u128) -> Option<i64> { self.inner.get(k) }
 }
 
 fn started(puts: Rc<Cell<u32>>) -> RevClock<Counting> {
@@ -48,4 +48,17 @@ fn an_expiry_that_does_not_fit_is_refused_not_wrapped() {
     assert_eq!(c.revoke(0, 1), None);
     let mut ok = RevClock::start(MemDisk::default(), 0, i64::MAX - REV_LIFE, true);
     assert_eq!(ok.revoke(0, 1), Some(i64::MAX));
+}
+
+#[test]
+fn a_record_whose_grace_end_does_not_fit_is_kept_not_wrapped_and_not_deleted() {
+    use relay_clock::{RevClock, REV_LIFE};
+    // until = i64::MAX: until + MARGIN does not fit. A debug build used to panic in tick; a release build wrapped, deleted the live record
+    // and let a revoked grant through.
+    let wall = i64::MAX - REV_LIFE;
+    let mut c = RevClock::start(MemDisk::default(), 0, wall, true);
+    assert_eq!(c.revoke(0, 7), Some(i64::MAX));
+    c.tick(60 * SEC, wall + 60 * SEC, true);
+    c.tick(3600 * SEC, wall + 3600 * SEC, true);
+    assert!(!c.deliver(3600 * SEC, 7, i64::MAX), "the revoked key must stay refused after ticks");
 }

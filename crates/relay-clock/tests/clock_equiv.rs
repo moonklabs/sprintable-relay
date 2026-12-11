@@ -50,13 +50,13 @@ fn replay(path: &std::path::Path) -> (usize, i64) {
             }
             "revoke" => {
                 let c = clock.as_mut().unwrap();
-                let got = c.revoke(o[1].as_i64().unwrap() * SEC, o[2].as_u64().unwrap());
+                let got = c.revoke(o[1].as_i64().unwrap() * SEC, o[2].as_u64().unwrap() as u128);
                 assert_eq!(got.map(|u| u / SEC), o[3].as_i64(), "{ctx}: until");
                 snap_eq(c, &o[4], &ctx);
             }
             "deliver" => {
                 let c = clock.as_ref().unwrap();
-                let (t, key, exp) = (o[1].as_i64().unwrap(), o[2].as_u64().unwrap(), o[3].as_i64().unwrap());
+                let (t, key, exp) = (o[1].as_i64().unwrap(), o[2].as_u64().unwrap() as u128, o[3].as_i64().unwrap());
                 let got = c.deliver(t * SEC, key, exp * SEC);
                 assert_eq!(got, o[4].as_bool().unwrap(), "{ctx}: deliver");
                 snap_eq(c, &o[5], &ctx);
