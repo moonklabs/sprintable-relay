@@ -21,6 +21,7 @@ hex.workspace = true
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 p256.workspace = true
 sha2.workspace = true
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
