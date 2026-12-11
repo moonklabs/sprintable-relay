@@ -948,7 +948,10 @@ async fn a_frame_sent_while_the_signature_is_out_is_not_lost_and_ends_the_socket
     let held = gate.lock().unwrap();
     let (mut ws, _) = c2_attempt(addr, "h1", true, true).await;
     ws.send(Message::binary(vec![1u8, 2, 3])).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // the check is really out (it holds the only pool permit and is parked on the gate) before anything is judged: without this a slow
+    // server task could still be waiting for C2, and the window below would pass for the wrong reason
+    let end = tokio::time::Instant::now() + Duration::from_secs(10);
+    while r.verify.available_permits() != 0 { assert!(tokio::time::Instant::now() < end, "the signature check never started"); tokio::time::sleep(Duration::from_millis(10)).await; }
     assert_eq!(r.host_count(), 0, "nothing registers while the check is out");
     // the frame was NOT read and answered with a close while the check is out (the old behaviour closed at once): nothing arrives in this window.
     // A slow machine can only make this pass more easily, never fail it - the window is a bound on a negative, not a budget for a result.
