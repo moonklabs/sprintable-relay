@@ -25,6 +25,12 @@ jobs:
         run: ./ci/clock_equiv.sh 0 60 12
       - name: reference model still kills its mutants
         run: python3 -I model/clock_model.py 1000 v110,m_nosync,m_rebase,m_revoke_back 12
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: image builds, runs non-root on a read-only filesystem, answers /ready
+        run: ./ci/image_check.sh
   audit:
     runs-on: ubuntu-latest
     steps:
