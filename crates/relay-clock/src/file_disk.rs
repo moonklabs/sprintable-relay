@@ -72,10 +72,16 @@ impl Step {
     }
 }
 
+/// Fault injection and the record of every step the disk code reached. A write, a sync and a directory sync are only ever done through
+/// the three helpers below, so the step marker and the real system call cannot drift apart.
 #[derive(Default)]
-struct Faults { at: Option<(Step, u32)>, torn: Option<usize> }
+struct Faults { at: Option<(Step, u32)>, torn: Option<usize>, trace: Vec<Step> }
 impl Faults {
+    fn write(&mut self, s: Step, f: &mut File, buf: &[u8]) -> io::Result<()> { self.hit(s)?; f.write_all(buf) }
+    fn sync(&mut self, s: Step, f: &File, data_only: bool) -> io::Result<()> { self.hit(s)?; if data_only { f.sync_data() } else { f.sync_all() } }
+    fn sync_dir(&mut self, s: Step, dir: &Path) -> io::Result<()> { self.hit(s)?; sync_dir(dir) }
     fn hit(&mut self, s: Step) -> io::Result<()> {
+        self.trace.push(s);
         match self.at {
             Some((st, n)) if st == s => {
                 if n == 0 { self.at = None; Err(io::Error::other("injected")) } else { self.at = Some((st, n - 1)); Ok(()) }
@@ -205,6 +211,11 @@ impl FileDisk {
     #[doc(hidden)]
     pub fn inject(&mut self, step: Step, n: u32) { self.faults.at = Some((step, n)); }
     /// Test hook: the next append writes only `bytes` of its record and then fails.
+    /// Test hook: every disk step reached since the last `clear_trace`, in order.
+    #[doc(hidden)]
+    pub fn trace(&self) -> &[Step] { &self.faults.trace }
+    #[doc(hidden)]
+    pub fn clear_trace(&mut self) { self.faults.trace.clear(); }
     #[doc(hidden)]
     pub fn inject_torn_append(&mut self, bytes: usize) { self.faults.torn = Some(bytes); self.faults.at = Some((Step::AppendWrite, 0)); }
 
@@ -215,10 +226,10 @@ impl FileDisk {
         if !self.files.contains_key(day) {
             self.faults.hit(Step::Create).map_err(|_| Step::Create)?;
             let mut f = OpenOptions::new().create_new(true).write(true).mode(0o600).open(&path).map_err(|_| Step::Create)?;
-            let r = self.faults.hit(Step::HeaderWrite).and_then(|_| f.write_all(&HEADER));
+            let r = self.faults.write(Step::HeaderWrite, &mut f, &HEADER);
             if r.is_err() { self.files.insert(day.to_string(), FileState { len: 0, max_until: i64::MIN, dirty: true }); return Err(Step::HeaderWrite); }
-            self.faults.hit(Step::HeaderSync).and_then(|_| f.sync_all()).map_err(|_| { self.files.insert(day.to_string(), FileState { len: 0, max_until: i64::MIN, dirty: true }); Step::HeaderSync })?;
-            self.faults.hit(Step::DirSync).and_then(|_| sync_dir(&self.dir)).map_err(|_| { self.files.insert(day.to_string(), FileState { len: 8, max_until: i64::MIN, dirty: false }); Step::DirSync })?;
+            self.faults.sync(Step::HeaderSync, &f, false).map_err(|_| { self.files.insert(day.to_string(), FileState { len: 0, max_until: i64::MIN, dirty: true }); Step::HeaderSync })?;
+            self.faults.sync_dir(Step::DirSync, &self.dir).map_err(|_| { self.files.insert(day.to_string(), FileState { len: 8, max_until: i64::MIN, dirty: false }); Step::DirSync })?;
             self.total += HEADER.len() as u64;
             self.files.insert(day.to_string(), FileState { len: 8, max_until: i64::MIN, dirty: false });
         }
@@ -230,13 +241,13 @@ impl FileDisk {
             self.files.get_mut(day).unwrap().dirty = false;
         }
         let torn = self.faults.torn.take();
-        let w = self.faults.hit(Step::AppendWrite).and_then(|_| f.write_all(rec));
+        let w = self.faults.write(Step::AppendWrite, &mut f, rec);
         if w.is_err() {
             if let Some(n) = torn { let _ = f.write_all(&rec[..n]); }
             self.files.get_mut(day).unwrap().dirty = true;
             return Err(Step::AppendWrite);
         }
-        if self.faults.hit(Step::AppendSync).and_then(|_| f.sync_data()).is_err() { self.files.get_mut(day).unwrap().dirty = true; return Err(Step::AppendSync); }
+        if self.faults.sync(Step::AppendSync, &f, true).is_err() { self.files.get_mut(day).unwrap().dirty = true; return Err(Step::AppendSync); }
         let st = self.files.get_mut(day).unwrap(); st.len += REC as u64;
         self.total += REC as u64;
         Ok(())
@@ -245,10 +256,10 @@ impl FileDisk {
     fn write_hwm(&mut self, v: i64) -> Result<(), Step> {
         let tmp = self.dir.join("clock.hwm.tmp"); let fin = self.dir.join("clock.hwm");
         let mut f = OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(&tmp).map_err(|_| Step::HwmWrite)?;
-        self.faults.hit(Step::HwmWrite).and_then(|_| f.write_all(&encode_hwm(v))).map_err(|_| Step::HwmWrite)?;
-        self.faults.hit(Step::HwmSync).and_then(|_| f.sync_all()).map_err(|_| Step::HwmSync)?;
+        self.faults.write(Step::HwmWrite, &mut f, &encode_hwm(v)).map_err(|_| Step::HwmWrite)?;
+        self.faults.sync(Step::HwmSync, &f, false).map_err(|_| Step::HwmSync)?;
         self.faults.hit(Step::HwmRename).and_then(|_| fs::rename(&tmp, &fin)).map_err(|_| Step::HwmRename)?;
-        self.faults.hit(Step::DirSync).and_then(|_| sync_dir(&self.dir)).map_err(|_| Step::DirSync)?;
+        self.faults.sync_dir(Step::DirSync, &self.dir).map_err(|_| Step::DirSync)?;
         Ok(())
     }
 }
@@ -286,7 +297,7 @@ impl Durable for FileDisk {
             if self.faults.hit(Step::Unlink).and_then(|_| fs::remove_file(self.dir.join(file_name(&d)))).is_err() { self.fail(Step::Unlink); return; }
             let st = self.files.remove(&d).unwrap(); self.total -= st.len; any = true;
         }
-        if any && self.faults.hit(Step::DirSync).and_then(|_| sync_dir(&self.dir)).is_err() { self.fail(Step::DirSync); }
+        if any && self.faults.sync_dir(Step::DirSync, &self.dir).is_err() { self.fail(Step::DirSync); }
     }
     fn failed(&self) -> Option<&'static str> { self.failed }
     fn retry(&mut self) {
