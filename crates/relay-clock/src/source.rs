@@ -68,7 +68,9 @@ mod imp {
     pub const BOOT_CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
     pub fn boot_ms() -> Option<u64> { clock(BOOT_CLOCK) }
     fn clock(id: libc::clockid_t) -> Option<u64> {
-        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: timespec is plain integers; all-zero is valid. (A struct literal does not compile where it has private padding fields,
+        // for example 32-bit Linux with 64-bit time.)
+        let mut ts: libc::timespec = unsafe { core::mem::zeroed() };
         // SAFETY: `ts` is a valid, writable timespec for the duration of the call.
         if unsafe { libc::clock_gettime(id, &mut ts) } != 0 { return None; }
         Some((ts.tv_sec as u64).checked_mul(1000)?.checked_add(ts.tv_nsec as u64 / 1_000_000)?)
@@ -89,7 +91,9 @@ mod imp {
     // (`CLOCK_UPTIME_RAW` is the one that stops).
     pub const BOOT_CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
     pub fn boot_ms() -> Option<u64> {
-        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: timespec is plain integers; all-zero is valid. (A struct literal does not compile where it has private padding fields,
+        // for example 32-bit Linux with 64-bit time.)
+        let mut ts: libc::timespec = unsafe { core::mem::zeroed() };
         // SAFETY: `ts` is a valid, writable timespec for the duration of the call.
         if unsafe { libc::clock_gettime(BOOT_CLOCK, &mut ts) } != 0 { return None; }
         Some((ts.tv_sec as u64).checked_mul(1000)?.checked_add(ts.tv_nsec as u64 / 1_000_000)?)

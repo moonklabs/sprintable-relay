@@ -3,7 +3,7 @@ REVIVED = a revoked, still-valid grant delivered (hard failure, must be 0).
 Variants: v110 (rules under test) and mutants m_nosync / m_rebase / m_nohwm / m_hwmwall / m_prune_settle / m_revoke_back
 (each must produce REVIVED > 0, otherwise the model is not testing that rule).
 Usage: python3 -I clock_model.py N variants days   |   python3 -I clock_model.py trace VAR SEED"""
-I64_MAX=2**63-1   # the relay stores times as i64 milliseconds
+I64_MAX=2**63-1   # the relay stores times as i64 milliseconds; the model counts seconds, so its bound is I64_MAX//1000
 
 import random, sys
 from multiprocessing import Pool
@@ -61,7 +61,7 @@ class Relay:
         if not s.up or s.reject_new: return None
         sn=s.safe(T); old=s.disk['recs'].get(key)
         if old is not None and old>sn: return old    # spec §5 R6-M2: a live key is answered at once - no disk write, expiry not extended
-        if sn>I64_MAX-REV_LIFE: return None                  # an expiry that does not fit is refused (fail closed), never wrapped
+        if sn>I64_MAX//1000-REV_LIFE: return None                  # an expiry that does not fit is refused (fail closed), never wrapped
         u=sn+REV_LIFE; s.disk['recs'][key]=u; s.mem[key]=u; return u
     def deliver(s,T,key,exp):
         if not s.up or not s.push: return False
