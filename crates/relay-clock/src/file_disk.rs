@@ -63,6 +63,8 @@ pub enum OpenError {
     UnsafeDir(String),
     /// a revocation file is not a plain file (a link, a folder)
     NotRegular(String),
+    /// a file named like a revocation file (`revoke-…`) whose name is not `revoke-YYYYMMDD.bin`: it may hold acknowledged revocations
+    BadName(String),
     /// more distinct keys on disk than the table limit: starting would exceed the memory budget
     TooManyEntries(usize),
 }
@@ -76,6 +78,7 @@ impl std::fmt::Display for OpenError {
             OpenError::BadHwm(m) => write!(f, "clock.hwm: {m}"),
             OpenError::MissingHwm => write!(f, "revocation files exist but clock.hwm is missing"),
             OpenError::UnsafeDir(m) => write!(f, "revocation directory is not private: {m}"),
+            OpenError::BadName(n) => write!(f, "file {n} looks like a revocation file but its name is not revoke-YYYYMMDD.bin"),
             OpenError::NotRegular(n) => write!(f, "revocation file {n} is not a plain file"),
             OpenError::TooManyEntries(n) => write!(f, "{n} revoked keys on disk, more than the table limit {MAX_ENTRIES}"),
         }
@@ -172,7 +175,7 @@ fn civil(ms: i64) -> (i64, i64, i64) {
 pub fn day_name(ms: i64) -> String { let (y, m, d) = civil(ms); format!("{y:04}{m:02}{d:02}") }
 /// The same, but only when the year has four digits (0001..=9999): a file name must be exactly eight digits to be read back after a
 /// restart, so a later time cannot be written at all.
-pub fn day_name_checked(ms: i64) -> Option<String> { let (y, _, _) = civil(ms); (1..=9999).contains(&y).then(|| day_name(ms)) }
+pub fn day_name_checked(ms: i64) -> Option<String> { let (y, _, _) = civil(ms); (0..=9999).contains(&y).then(|| day_name(ms)) }
 /// milliseconds at the end of the day named `YYYYMMDD`
 fn day_end_ms(name: &str) -> Option<i64> {
     let (y, m, d): (i64, i64, i64) = (name.get(..4)?.parse().ok()?, name.get(4..6)?.parse().ok()?, name.get(6..8)?.parse().ok()?);
@@ -225,7 +228,10 @@ impl FileDisk {
         let mut names: Vec<String> = Vec::new();
         for e in fs::read_dir(dir)? {
             let e = faults.hit(Step::ReadDirEntry).and_then(|_| e)?;
-            if let Ok(n) = e.file_name().into_string() {
+            let n = e.file_name().into_string().map_err(|o| OpenError::BadName(o.to_string_lossy().into_owned()))?;
+            {
+                // a name that starts like ours but is not exactly `revoke-YYYYMMDD.bin` is never skipped: its records would be forgotten
+                if n.starts_with("revoke-") && day_of(&n).is_none() { return Err(OpenError::BadName(n)); }
                 if day_of(&n).is_some() {
                     if !fs::symlink_metadata(e.path())?.file_type().is_file() { return Err(OpenError::NotRegular(n)); }
                     names.push(n);
@@ -339,7 +345,7 @@ impl Durable for FileDisk {
     fn records(&self) -> Vec<(Key, i64)> { self.idx.iter().map(|(k, u)| (*k, *u)).collect() }
     fn put(&mut self, key: Key, until: i64, now: i64) -> bool {
         if self.failed.is_some() { return false; }
-        let Some(day) = day_name_checked(now) else { return false }; // a year outside 0001..9999 cannot be named: refuse, the disk has not failed
+        let Some(day) = day_name_checked(now) else { return false }; // a year outside 0000..9999 cannot be named: refuse, the disk has not failed
         if self.idx.len() >= self.max_entries && !self.idx.contains_key(&key) { return false; } // table full: new revocation refused, existing stay
         let need = REC as u64 + if self.files.contains_key(&day) { 0 } else { HEADER.len() as u64 };
         if self.total + need > self.max_bytes { return false; } // full: the new revocation is refused, the disk has not failed
