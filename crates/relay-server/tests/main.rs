@@ -139,5 +139,5 @@ async fn a_valid_tls_configuration_serves_tls_and_not_plain_text() {
     plain.write_all(b"GET /health HTTP/1.1\r\nHost: relay.example\r\n\r\n").await.unwrap();
     let mut out = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(2), plain.read_to_end(&mut out)).await;
-    assert!(!String::from_utf8_lossy(&out).contains("200"), "plain text was answered");
+    assert!(!String::from_utf8_lossy(&out).starts_with("HTTP/"), "plain text was answered: {}", String::from_utf8_lossy(&out));
 }

@@ -1,5 +1,5 @@
+use crate::conn::{Conn, Next};
 use crate::http::{self, Head};
-use futures_util::{SinkExt, StreamExt};
 use relay_core::control::{Admit, CloseKind, ControlSession, Ctx, Event, Policy};
 use relay_core::host::{AdmitReq, HostEntry, Refuse};
 use relay_core::preauth::{Kind as PreKind, Limits as PreLimits, Preauth, Ticket};
@@ -13,13 +13,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, watch, Semaphore};
-use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame, Role, WebSocketConfig};
+use tokio::time::Instant as TInstant;
+use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{handshake::derive_accept_key, Message};
 use tokio_tungstenite::WebSocketStream;
 
 pub trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
-pub type Ws = WebSocketStream<Box<dyn Io>>;
+/// Every server-side socket is a `Metered` one: the type makes a connection that skips the read slice impossible to build.
+pub type Ws = WebSocketStream<crate::conn::Metered<Box<dyn Io>>>;
 
 pub const MAX_MESSAGE: usize = 65_540;
 
@@ -40,6 +42,8 @@ pub struct Config {
     pub refusal_delay: Duration,
     pub half_open: Duration,
     pub idle: Duration,
+    /// an open control connection that has sent nothing at all (no message, no ping) for this long is gone
+    pub control_liveness: Duration,
     pub max_pipe_life: Duration,
     pub preauth: PreLimits,
     pub upgrades_per_min: usize,
@@ -57,7 +61,7 @@ impl Config {
         Config { aud, max_token_ttl_s: 2_592_000, max_pipes: 8, pow_bits: 0, max_hosts: 100_000, first_msg_lens: vec![125, 51],
             head_wait: Duration::from_secs(5), c2_wait: Duration::from_secs(5), c8_wait: Duration::from_secs(5), a2_wait: Duration::from_secs(3),
             claim_wait: Duration::from_secs(5), refusal_delay: Duration::from_millis(300), half_open: Duration::from_secs(15),
-            idle: Duration::from_secs(60), max_pipe_life: Duration::from_secs(24 * 3600), preauth: PreLimits::default(), upgrades_per_min: 60, upgrade_table_keys: 200_000, tick: Duration::from_secs(1), pipe_rate_bytes_per_s: 2 * 1024 * 1024, pipe_burst_bytes: 8 * 1024 * 1024,
+            idle: Duration::from_secs(60), control_liveness: Duration::from_secs(3600), max_pipe_life: Duration::from_secs(24 * 3600), preauth: PreLimits::default(), upgrades_per_min: 60, upgrade_table_keys: 200_000, tick: Duration::from_secs(1), pipe_rate_bytes_per_s: 2 * 1024 * 1024, pipe_burst_bytes: 8 * 1024 * 1024,
             verify_pool: std::thread::available_parallelism().map_or(2, |n| n.get()) }
     }
 }
@@ -107,16 +111,8 @@ impl Drop for PreGuard { fn drop(&mut self) { self.release(); } }
 
 fn rand(b: &mut [u8]) { getrandom::fill(b).expect("os randomness"); }
 
-fn ws_config() -> WebSocketConfig {
+pub(crate) fn ws_config() -> WebSocketConfig {
     WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE))
-}
-
-/// How long a final close frame may take before the socket is simply dropped (a peer that stopped reading must not
-/// hold the task, and with it the slot, forever).
-const CLOSE_WAIT: Duration = Duration::from_secs(2);
-
-async fn close_normal(ws: &mut Ws) {
-    let _ = tokio::time::timeout(CLOSE_WAIT, ws.send(Message::Close(Some(CloseFrame { code: CloseCode::Normal, reason: "".into() })))).await;
 }
 
 fn hex32(s: &str) -> Option<[u8; 32]> { let v = hex::decode(s).ok()?; v.try_into().ok() }
@@ -162,6 +158,9 @@ impl Relay {
     /// stand-in for `safe_now`: wall time at start plus monotonic elapsed (the durable revocation clock replaces this).
     pub fn now_ms(&self) -> u64 { self.wall0_ms + self.start.elapsed().as_millis() as u64 }
     pub fn mono_ms(&self) -> u64 { self.start.elapsed().as_millis() as u64 }
+    /// Slots (waiting or established) across all hosts; for tests.
+    #[doc(hidden)]
+    pub fn slot_count(&self) -> usize { let hs: Vec<_> = self.hosts.lock().unwrap().values().cloned().collect(); hs.iter().map(|h| h.lock().unwrap().entry.slot_count()).sum() }
     pub fn host_count(&self) -> usize { self.hosts.lock().unwrap().len() }
 
     /// Serve one accepted TCP (or TLS) stream.
@@ -208,7 +207,7 @@ impl Relay {
         let guard = PreGuard { relay: self.clone(), t: Some(ticket) };
         let accept = derive_accept_key(head.ws_key.as_ref().unwrap().as_bytes());
         if io.write_all(&http::switching(&accept)).await.is_err() { return; }
-        let ws = WebSocketStream::from_raw_socket(io, Role::Server, Some(ws_config())).await;
+        let ws = WebSocketStream::from_raw_socket(crate::conn::Metered::new(io), Role::Server, Some(ws_config())).await;
         match kind {
             0 => self.control_door(ws, ip, guard).await,
             1 => { let hid = hex32(path.strip_prefix("/r/v1/a/").unwrap()).unwrap(); self.app_door(ws, hid, ip, guard).await }
@@ -231,28 +230,28 @@ impl Relay {
     }
 
     // ---- host control door ---------------------------------------------------------------------------
-    async fn control_door(self: Arc<Self>, mut ws: Ws, _ip: IpAddr, mut guard: PreGuard) {
+    async fn control_door(self: Arc<Self>, ws: Ws, _ip: IpAddr, mut guard: PreGuard) {
+        let mut conn = Conn::new(ws, self.cfg.idle);
         let mut nonce = [0u8; 32]; rand(&mut nonce);
         let (session, c1) = ControlSession::new(self.cfg.aud, nonce, self.now_ms(), self.cfg.pow_bits,
             Policy { max_token_ttl_s: self.cfg.max_token_ttl_s, max_pipes: self.cfg.max_pipes });
-        if ws.send(Message::binary(c1)).await.is_err() { return; }
         let mut local = Some(session);
         let mut shared: Option<Arc<Mutex<HostInner>>> = None;
+        // the registration is removed when this task ends by any path, including being dropped at an await point
+        let cleanup = ControlCleanup { relay: self.clone(), host: Mutex::new(None) };
         let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (kill_tx, mut kill_rx) = watch::channel(false);
+        let (kill_tx, kill_rx) = watch::channel(false);
+        conn.set_close(kill_rx);
         let mut ctl_tx = Some(ctl_tx); let mut kill_tx = Some(kill_tx);
+        // C2 must come within `c2_wait` of C1; the deadline is one absolute instant, written before C1 goes out
+        conn.step(Some(TInstant::now() + self.cfg.c2_wait));
+        if !conn.send(Message::binary(c1)).await { conn.close().await; return; }
         loop {
-            let wait = if shared.is_none() { self.cfg.c2_wait } else if shared.as_ref().map_or(false, |h| h.lock().unwrap().control.phase() == relay_core::control::Phase::Open) { Duration::from_secs(3600) } else { self.cfg.c8_wait };
-            let msg = tokio::select! {
-                m = tokio::time::timeout(wait, ws.next()) => match m { Ok(Some(Ok(m))) => m, _ => break },
-                f = ctl_rx.recv() => { match f { Some(f) => { if !Self::send_or_closed(&mut ws, Message::binary(f), &mut kill_rx, self.cfg.idle).await { break; } continue; } None => break } }
-                _ = kill_rx.changed() => break,
-            };
-            let bytes = match msg {
-                Message::Binary(b) => b,
-                Message::Ping(_) => { if !Self::flush_or_closed(&mut ws, &mut kill_rx, self.cfg.idle).await { break; } continue; }
-                Message::Pong(_) => continue,
-                _ => break,
+            let bytes = match conn.next(ctl_rx.recv()).await {
+                Next::Binary(b) => b,
+                // a queued control notification (C4, revocation echo, ...) goes out under the same step deadline
+                Next::Other(Some(f)) => { if !conn.send(Message::binary(f)).await { break; } continue; }
+                Next::Other(None) | Next::Closed | Next::Expired => break,
             };
             let now = self.now_ms();
             let count = self.host_count();
@@ -263,7 +262,7 @@ impl Relay {
                 if let Some(s) = local.as_mut() { s.on_binary(&bytes, &mut ctx) }
                 else { let h = shared.as_ref().unwrap(); h.lock().unwrap().control.on_binary(&bytes, &mut ctx) }
             };
-            for f in step.send { if ws.send(Message::binary(f)).await.is_err() { self.finish_control(&shared); return; } }
+            for f in step.send { if !conn.send(Message::binary(f)).await { self.finish_control(&shared); conn.close().await; return; } }
             for ev in step.events {
                 match ev {
                     Event::Registered { host_id } => {
@@ -271,6 +270,7 @@ impl Relay {
                         let inner = Arc::new(Mutex::new(HostInner { control: session, entry: HostEntry::new(self.cfg.max_pipes as usize),
                             ctl_tx: ctl_tx.take().unwrap(), kill: kill_tx.take().unwrap(), slots: HashMap::new() }));
                         let old = self.hosts.lock().unwrap().insert(host_id, inner.clone());
+                        *cleanup.host.lock().unwrap() = Some(inner.clone());
                         if let Some(old) = old { self.shutdown_host(&old); }
                         shared = Some(inner);
                         guard.release();
@@ -283,12 +283,16 @@ impl Relay {
             }
             match step.close {
                 Some(CloseKind::Silent) => break,
-                Some(CloseKind::AfterFloor) => { tokio::time::sleep(self.cfg.refusal_delay).await; break; }
+                Some(CloseKind::AfterFloor) => { conn.floor(TInstant::now() + self.cfg.refusal_delay).await; break; }
                 None => {}
             }
+            // a message that advanced the protocol: the next step gets its own absolute deadline (none once the control channel is open)
+            let open = shared.as_ref().map_or(false, |h| h.lock().unwrap().control.phase() == relay_core::control::Phase::Open);
+            if open { conn.keepalive(self.cfg.control_liveness); }
+            conn.step(if open { conn.deadline() } else if shared.is_some() { Some(TInstant::now() + self.cfg.c8_wait) } else { conn.deadline() });
         }
         self.finish_control(&shared);
-        close_normal(&mut ws).await;
+        conn.close().await;
     }
 
     fn signal(g: &mut HostInner, ids: &[ConnId]) { for c in ids { if let Some(s) = g.slots.get(c) { let _ = s.close.send(true); } } }
@@ -306,64 +310,73 @@ impl Relay {
     fn finish_control(&self, shared: &Option<Arc<Mutex<HostInner>>>) { if let Some(h) = shared { self.shutdown_host(h); } }
 
     // ---- app door ------------------------------------------------------------------------------------
-    async fn app_door(self: Arc<Self>, mut ws: Ws, host_id: HostId, ip: IpAddr, mut guard: PreGuard) {
+    async fn app_door(self: Arc<Self>, ws: Ws, host_id: HostId, ip: IpAddr, mut guard: PreGuard) {
+        let mut conn = Conn::new(ws, self.cfg.idle);
+        // A2 (and its verification) must be done within `a2_wait` of A1; the instant is taken at door entry, before any lock
+        let a2_by = TInstant::now() + self.cfg.a2_wait;
         let mut nonce = [0u8; 32]; rand(&mut nonce);
-        if ws.send(Message::binary(p::a1(&nonce, self.now_ms()))).await.is_err() { return; }
-        let a2 = match tokio::time::timeout(self.cfg.a2_wait, ws.next()).await { Ok(Some(Ok(Message::Binary(b)))) => b, _ => { close_normal(&mut ws).await; return; } };
-        let t_recv = tokio::time::Instant::now();
-        let granted = match self.verify_a2_pooled(&a2, nonce, host_id).await { Ok((akh, parsed)) => self.admit_a2(akh, parsed, &host_id, ip), Err(()) => Err(()) };
+        // the host's own signal ends this wait if the host goes before A2 comes (replaced by the slot's signal once admitted)
+        // lock order: `hosts` is released before a host is locked (`shutdown_host` takes them the other way round)
+        let host = self.hosts.lock().unwrap().get(&host_id).cloned();
+        let host_gone = host.map(|h| h.lock().unwrap().kill.subscribe());
+        if let Some(rx) = host_gone { conn.set_close(rx); }
+        conn.step(Some(a2_by));
+        if !conn.send(Message::binary(p::a1(&nonce, self.now_ms()))).await { conn.close().await; return; }
+        let a2 = match conn.next(std::future::pending::<()>()).await { Next::Binary(b) => b, _ => { conn.close().await; return; } };
+        let t_recv = TInstant::now();
+        let verified = match self.start_a2_verify(&a2, nonce, host_id) {
+            // the signature check runs on the pool; the deadline and the close signal stay in force meanwhile, the socket is not read
+            Some(mut work) => match conn.wait_for(&mut work).await { Next::Other(Ok(r)) => r, _ => Err(()) },
+            None => Err(()),
+        };
+        let granted = match verified { Ok((akh, parsed)) => self.admit_a2(akh, parsed, &host_id, ip, a2_by), Err(()) => Err(()) };
         if granted.is_ok() { guard.release(); }
         let (g, host, close_rx, hand_rx) = match granted {
             Ok(x) => x,
-            Err(()) => { self.metrics.a2_refused.fetch_add(1, Ordering::Relaxed); tokio::time::sleep_until(t_recv + self.cfg.refusal_delay).await; close_normal(&mut ws).await; return; }
+            Err(()) => { self.metrics.a2_refused.fetch_add(1, Ordering::Relaxed); conn.floor(t_recv + self.cfg.refusal_delay).await; conn.close().await; return; }
         };
+        // the slot is released on every way out of this task, also when the task is dropped at an await point
+        let mut slot = SlotGuard { relay: self.clone(), held: Some((host.clone(), g.conn_id)) };
         self.metrics.a2_admitted.fetch_add(1, Ordering::Relaxed);
-        let mut close_rx = close_rx; let mut hand_rx = hand_rx;
-        let mut first: Option<Vec<u8>> = None;
-        let half_open = tokio::time::sleep(self.cfg.half_open);
-        tokio::pin!(half_open);
+        conn.set_close(close_rx.clone());
+        // until the host's data socket arrives the pipe is half-open: one absolute deadline from admission; the app may
+        // send its first message meanwhile (kept for the pipe), nothing else
+        conn.step(Some(TInstant::now() + self.cfg.half_open));
+        let mut hand_rx = hand_rx;
+        let mut first: Option<(Vec<u8>, TInstant)> = None;
         let host_ws = loop {
-            tokio::select! {
-                h = &mut hand_rx => match h { Ok(h) => break Some(h), Err(_) => break None },
-                _ = &mut half_open => break None,
-                _ = close_rx.changed() => break None,
-                m = ws.next() => match m {
-                    Some(Ok(Message::Binary(b))) if first.is_none() && self.cfg.first_msg_lens.contains(&b.len()) => first = Some(b.to_vec()),
-                    Some(Ok(Message::Ping(_))) => {
-                        // bounded by the slot's close signal and the half-open deadline like every other wait here
-                        tokio::select! {
-                            ok = Self::flush_or_closed(&mut ws, &mut close_rx, self.cfg.half_open) => if !ok { break None },
-                            _ = &mut half_open => break None,
-                        }
-                    }
-                    Some(Ok(Message::Pong(_))) => {}
-                    _ => break None,
-                },
+            match conn.next(&mut hand_rx).await {
+                Next::Other(Ok(h)) => break Some(h),
+                Next::Binary(b) if first.is_none() && self.cfg.first_msg_lens.contains(&b.len()) => first = Some((b, TInstant::now())),
+                _ => break None,
             }
         };
-        let Some(mut host_ws) = host_ws else { self.drop_slot(&host, &g); close_normal(&mut ws).await; return; };
-        self.metrics.pipes_open.fetch_add(1, Ordering::Relaxed);
-        self.pipe(&mut ws, &mut host_ws, &mut close_rx, first).await;
-        self.metrics.pipes_open.fetch_sub(1, Ordering::Relaxed);
-        self.drop_slot(&host, &g);
-        close_normal(&mut ws).await; close_normal(&mut host_ws).await;
+        let Some(host_ws) = host_ws else { slot.release(); conn.close().await; return; };
+        let mut host_conn = Conn::new(host_ws, self.cfg.idle);
+        host_conn.set_close(close_rx);
+        {
+            let _open = PipeGauge::new(&self);
+            self.pipe(&mut conn, &mut host_conn, first).await;
+        }
+        slot.release();
+        conn.close().await; host_conn.close().await;
     }
 
     #[allow(clippy::type_complexity)]
-    /// Signature checks run on the blocking pool behind a bounded number of permits; when none is free the request is
-    /// refused (never queued) so a flood cannot build a verification backlog (spec §3).
-    async fn verify_a2_pooled(&self, a2b: &[u8], nonce: [u8; 32], host_id: HostId) -> Result<([u8; 32], p::A2), ()> {
-        let Ok(permit) = self.verify.clone().try_acquire_owned() else { self.metrics.verify_pool_refused.fetch_add(1, Ordering::Relaxed); return Err(()); };
+    /// Starts a signature check on the blocking pool behind a bounded number of permits; when none is free the request is
+    /// refused (never queued) so a flood cannot build a verification backlog (spec §3). The permit belongs to the task and
+    /// returns when it ends, whatever happened to the connection meanwhile.
+    fn start_a2_verify(&self, a2b: &[u8], nonce: [u8; 32], host_id: HostId) -> Option<tokio::task::JoinHandle<Result<([u8; 32], p::A2), ()>>> {
+        let Ok(permit) = self.verify.clone().try_acquire_owned() else { self.metrics.verify_pool_refused.fetch_add(1, Ordering::Relaxed); return None; };
         let (aud, ttl, now) = (self.cfg.aud, self.cfg.max_token_ttl_s, self.now_ms());
         let a2b = a2b.to_vec();
-        tokio::task::spawn_blocking(move || {
+        Some(tokio::task::spawn_blocking(move || {
             let r = p::verify_a2(&a2b, p::VER, &nonce, &aud, &host_id, now, ttl).map_err(|_| ()).and_then(|akh| p::parse_a2(&a2b).map(|m| (akh, m)).map_err(|_| ()));
             drop(permit); r
-        }).await.map_err(|_| ())?
+        }))
     }
-
     #[allow(clippy::type_complexity)]
-    fn admit_a2(&self, akh: [u8; 32], m: p::A2, host_id: &HostId, ip: IpAddr)
+    fn admit_a2(&self, akh: [u8; 32], m: p::A2, host_id: &HostId, ip: IpAddr, by: TInstant)
         -> Result<(GrantedConn, Arc<Mutex<HostInner>>, watch::Receiver<bool>, oneshot::Receiver<Ws>), ()> {
         let now = self.now_ms();
         let host = self.hosts.lock().unwrap().get(host_id).cloned().ok_or(())?;
@@ -371,11 +384,20 @@ impl Relay {
         let req = AdmitReq { now_ms: now, mono_ms: self.mono_ms(), token_app_key_hash: m.token.app_key_hash, app_key_hash: akh,
             token_exp_ms: m.token.exp_ms, pairing_ref: m.token.body_hash(), ip: ip_prefix(ip) };
         let inner = &mut *g;
+        // the host may have gone between the lookup and this lock: its kill signal is raised under this same lock
+        if *inner.kill.borrow() { return Err(()); }
+        // waiting for this lock may have run past the step: a verdict that comes after the deadline admits nothing
+        if TInstant::now() >= by { return Err(()); }
         let granted = inner.entry.admit(&inner.control, &mut rand, &req).map_err(|e: Refuse| { let _ = e; })?;
         let (close_tx, close_rx) = watch::channel(false);
         let (hand_tx, hand_rx) = oneshot::channel();
         inner.slots.insert(granted.conn_id, SlotCtl { close: close_tx, handoff: Some(hand_tx) });
         self.conns.lock().unwrap().insert(granted.conn_id, *host_id);
+        // the last look at the clock, right before anything is announced: taking the table lock may have run past the step
+        if TInstant::now() >= by {
+            inner.entry.closed(&granted.conn_id); inner.slots.remove(&granted.conn_id); self.conns.lock().unwrap().remove(&granted.conn_id);
+            return Err(());
+        }
         let _ = inner.ctl_tx.send(granted.c4.clone());
         drop(g);
         Ok((GrantedConn { conn_id: granted.conn_id }, host, close_rx, hand_rx))
@@ -389,16 +411,32 @@ impl Relay {
     }
 
     // ---- host data door ------------------------------------------------------------------------------
-    async fn host_door(self: Arc<Self>, mut ws: Ws, conn_id: ConnId, host: Arc<Mutex<HostInner>>, mut guard: PreGuard) {
-        let t0 = tokio::time::Instant::now();
-        let frame = match tokio::time::timeout(self.cfg.claim_wait, ws.next()).await { Ok(Some(Ok(Message::Binary(b)))) => b, _ => { self.metrics.claims_failed.fetch_add(1, Ordering::Relaxed); close_normal(&mut ws).await; return; } };
-        let t_recv = tokio::time::Instant::now().max(t0);
+    async fn host_door(self: Arc<Self>, ws: Ws, conn_id: ConnId, host: Arc<Mutex<HostInner>>, mut guard: PreGuard) {
+        let mut conn = Conn::new(ws, self.cfg.idle);
+        // the claim and its verification must be done within `claim_wait` of the upgrade; taken before any lookup or lock
+        let claim_by = TInstant::now() + self.cfg.claim_wait;
+        // the slot's close signal (revocation, token end, host gone) ends this wait too
+        let close_rx = host.lock().unwrap().slots.get(&conn_id).map(|sl| sl.close.subscribe());
+        match close_rx {
+            Some(rx) => conn.set_close(rx),
+            // the slot went away between the lookup and the upgrade: nobody is waiting for this socket any more
+            None => {
+                // nobody waits for this socket; the host's own signal still ends the refusal floor early if the host goes meanwhile
+                self.metrics.claims_failed.fetch_add(1, Ordering::Relaxed);
+                conn.set_close(host.lock().unwrap().kill.subscribe());
+                conn.floor(TInstant::now() + self.cfg.refusal_delay).await; conn.close().await; return;
+            }
+        }
+        conn.step(Some(claim_by));
+        let frame = match conn.next(std::future::pending::<()>()).await { Next::Binary(b) => b, _ => { self.metrics.claims_failed.fetch_add(1, Ordering::Relaxed); conn.close().await; return; } };
+        let t_recv = TInstant::now();
         let (pub_h, cap) = { let g = host.lock().unwrap(); (g.control.pub_h(), g.entry.expected_cap(&conn_id)) };
         let ok = match (pub_h, cap) {
             (Some(k), Some(cap)) => match self.verify.clone().try_acquire_owned() {
                 Ok(permit) => {
-                    let (aud, frame) = (self.cfg.aud, frame.to_vec());
-                    tokio::task::spawn_blocking(move || { let r = p::verify_claim(&frame, &k, &aud, &conn_id, &cap).is_ok(); drop(permit); r }).await.unwrap_or(false)
+                    let aud = self.cfg.aud;
+                    let mut work = tokio::task::spawn_blocking(move || { let r = p::verify_claim(&frame, &k, &aud, &conn_id, &cap).is_ok(); drop(permit); r });
+                    matches!(conn.wait_for(&mut work).await, Next::Other(Ok(true)))
                 }
                 Err(_) => { self.metrics.verify_pool_refused.fetch_add(1, Ordering::Relaxed); false }
             },
@@ -407,77 +445,79 @@ impl Relay {
         let handoff = if ok {
             let mut g = host.lock().unwrap();
             let inner = &mut *g;
-            if inner.entry.pipe_established(&conn_id, self.mono_ms()) { inner.slots.get_mut(&conn_id).and_then(|s| s.handoff.take()) }
+            // a host that went between the verification and this lock has already closed every slot: nothing is established
+            // ... and a claim that waited for this lock past its deadline establishes nothing
+            if !*inner.kill.borrow() && TInstant::now() < claim_by && inner.entry.pipe_established(&conn_id, self.mono_ms()) { inner.slots.get_mut(&conn_id).and_then(|s| s.handoff.take()) }
             else { if let Some(sl) = inner.slots.get(&conn_id) { let _ = sl.close.send(true); } None }
         } else { None };
         if handoff.is_some() { guard.release(); }
         match handoff {
-            Some(tx) => { self.metrics.pipes_established.fetch_add(1, Ordering::Relaxed); if let Err(mut ws) = tx.send(ws) { close_normal(&mut ws).await; } }
-            None => { self.metrics.claims_failed.fetch_add(1, Ordering::Relaxed); tokio::time::sleep_until(t_recv + self.cfg.refusal_delay).await; close_normal(&mut ws).await; }
+            Some(tx) => {
+                self.metrics.pipes_established.fetch_add(1, Ordering::Relaxed);
+                // the pipe owns the socket from here and sets its own deadlines
+                if let Err(ws) = tx.send(conn.into_ws()) { Conn::new(ws, self.cfg.idle).close().await; }
+            }
+            None => { self.metrics.claims_failed.fetch_add(1, Ordering::Relaxed); conn.floor(t_recv + self.cfg.refusal_delay).await; conn.close().await; }
         }
     }
 
     // ---- pipe ----------------------------------------------------------------------------------------
-    async fn pipe(&self, a: &mut Ws, h: &mut Ws, close_rx: &mut watch::Receiver<bool>, first: Option<Vec<u8>>) {
-        let last = Arc::new(AtomicU64::new(self.mono_ms()));
-        let life = tokio::time::sleep(self.cfg.max_pipe_life);
-        tokio::pin!(life);
+    /// Forwards messages between the app and the host until either side ends, the slot is told to close, the pipe's
+    /// life is over, or nothing but pings has crossed for `idle`. The pipe has one absolute deadline: the earlier of
+    /// "max life" and "last data + idle"; only data moves the idle part (never a ping).
+    async fn pipe(&self, a: &mut Conn, h: &mut Conn, first: Option<(Vec<u8>, TInstant)>) {
+        let life_end = TInstant::now() + self.cfg.max_pipe_life;
         let idle = self.cfg.idle;
+        let slide = |now: TInstant| (now + idle).min(life_end);
+        // the first message (kept while the host was not there yet) is data from the moment it arrived
+        let started = first.as_ref().map_or_else(TInstant::now, |(_, at)| *at);
+        a.step(Some(slide(started))); h.step(Some(slide(started)));
         let (rate, burst) = (self.cfg.pipe_rate_bytes_per_s, self.cfg.pipe_burst_bytes);
         let mut up = TokenBucket::new(rate, burst, self.mono_ms());
         let mut down = TokenBucket::new(rate, burst, self.mono_ms());
-        // the stored first message counts against the upstream bucket like every other message
-        if let Some(f) = first {
+        // the stored first message counts against the upstream bucket like every other message, and is data like any other
+        if let Some((f, _)) = first {
             if !up.take(self.mono_ms(), f.len() as u64) { self.metrics.pipes_throttled.fetch_add(1, Ordering::Relaxed); return; }
-            if !Self::send_or_closed(h, Message::binary(f), close_rx, self.cfg.idle).await { return; }
+            if !h.send(Message::binary(f)).await { return; }
         }
         loop {
-            let deadline = tokio::time::Instant::now() + idle.saturating_sub(Duration::from_millis(self.mono_ms().saturating_sub(last.load(Ordering::Relaxed))));
-            tokio::select! {
-                _ = Self::wait_closed(close_rx) => return,
-                _ = &mut life => return,
-                _ = tokio::time::sleep_until(deadline) => { if self.mono_ms().saturating_sub(last.load(Ordering::Relaxed)) >= idle.as_millis() as u64 { return; } }
-                m = a.next() => if !Self::forward(m, a, h, &last, self, &mut up, close_rx).await { return },
-                m = h.next() => if !Self::forward(m, h, a, &last, self, &mut down, close_rx).await { return },
-            }
+            let (from_app, r) = tokio::select! {
+                r = a.next(std::future::pending::<()>()) => (true, r),
+                r = h.next(std::future::pending::<()>()) => (false, r),
+            };
+            let Next::Binary(b) = r else { return };
+            let bucket = if from_app { &mut up } else { &mut down };
+            if !bucket.take(self.mono_ms(), b.len() as u64) { self.metrics.pipes_throttled.fetch_add(1, Ordering::Relaxed); return; }
+            // data counts from the moment it is accepted, not from the end of its forwarding
+            let d = Some(slide(TInstant::now())); a.step(d); h.step(d);
+            let to = if from_app { &mut *h } else { &mut *a };
+            if !to.send(Message::binary(b)).await { return; }
         }
     }
+}
 
-    /// Resolves once the slot's close signal has been raised (also if it was raised before the call).
-    async fn wait_closed(rx: &mut watch::Receiver<bool>) {
-        loop { if *rx.borrow_and_update() { return; } if rx.changed().await.is_err() { return; } }
-    }
+/// Releases an admitted app's slot when its task ends by any path (also when the task is dropped at an await).
+struct SlotGuard { relay: Arc<Relay>, held: Option<(Arc<Mutex<HostInner>>, ConnId)> }
+impl SlotGuard {
+    fn release(&mut self) { if let Some((host, id)) = self.held.take() { self.relay.drop_slot(&host, &GrantedConn { conn_id: id }); } }
+}
+impl Drop for SlotGuard { fn drop(&mut self) { self.release(); } }
 
-    /// Sends one message; gives up (false) when the peer does not take it within `limit`, or as soon as the slot is
-    /// told to close, so revocation and token end are not held up by a peer that stopped reading.
-    async fn send_or_closed(to: &mut Ws, m: Message, rx: &mut watch::Receiver<bool>, limit: Duration) -> bool {
-        tokio::select! {
-            r = tokio::time::timeout(limit, to.send(m)) => r.map_or(false, |r| r.is_ok()),
-            _ = Self::wait_closed(rx) => false,
-        }
-    }
+/// Counts an open pipe for as long as it exists.
+struct PipeGauge(Arc<Relay>);
+impl PipeGauge { fn new(r: &Arc<Relay>) -> Self { r.metrics.pipes_open.fetch_add(1, Ordering::Relaxed); PipeGauge(r.clone()) } }
+impl Drop for PipeGauge { fn drop(&mut self) { self.0.metrics.pipes_open.fetch_sub(1, Ordering::Relaxed); } }
 
-    /// Flushes the queued pong; like a data send it gives up on the close signal or after `limit`.
-    async fn flush_or_closed(ws: &mut Ws, rx: &mut watch::Receiver<bool>, limit: Duration) -> bool {
-        tokio::select! {
-            r = tokio::time::timeout(limit, ws.flush()) => r.map_or(false, |r| r.is_ok()),
-            _ = Self::wait_closed(rx) => false,
-        }
-    }
-
-    async fn forward(m: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>, from: &mut Ws, to: &mut Ws, last: &AtomicU64, me: &Relay, bucket: &mut TokenBucket, close_rx: &mut watch::Receiver<bool>) -> bool {
-        match m {
-            Some(Ok(Message::Binary(b))) => { if !bucket.take(me.mono_ms(), b.len() as u64) { me.metrics.pipes_throttled.fetch_add(1, Ordering::Relaxed); return false; } last.store(me.mono_ms(), Ordering::Relaxed); Self::send_or_closed(to, Message::Binary(b), close_rx, me.cfg.idle).await }
-            Some(Ok(Message::Ping(_))) => Self::flush_or_closed(from, close_rx, me.cfg.idle).await,
-            Some(Ok(Message::Pong(_))) => true,
-            _ => false,
-        }
-    }
+/// Removes a control connection's registration when its task ends, however it ends (also when the task is dropped mid-await).
+struct ControlCleanup { relay: Arc<Relay>, host: Mutex<Option<Arc<Mutex<HostInner>>>> }
+impl Drop for ControlCleanup {
+    fn drop(&mut self) { if let Some(h) = self.host.lock().unwrap_or_else(|e| e.into_inner()).take() { self.relay.shutdown_host(&h); } }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::{SinkExt, StreamExt};
     use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
@@ -497,35 +537,63 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), h).await.expect("the stuck control connection was dropped").unwrap();
     }
 
-    async fn ws_pair(cap: usize) -> (Ws, tokio::io::DuplexStream) {
-        let (a, b) = duplex(cap);
-        (WebSocketStream::from_raw_socket(Box::new(a) as Box<dyn Io>, Role::Server, None).await, b)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_app_door_never_holds_the_host_table_while_it_waits_for_a_host_lock() {
+        // shutdown_host holds a host and then takes the table; the app door must not hold the table and then wait for a host
+        let relay = Relay::new(Config::new([0u8; 32]), 0);
+        let (session, _c1) = ControlSession::new([0u8; 32], [1u8; 32], 0, 0, Policy { max_token_ttl_s: 3600, max_pipes: 8 });
+        let (ctl_tx, _ctl_rx) = mpsc::unbounded_channel();
+        let (kill, _kill_rx) = watch::channel(false);
+        let host = Arc::new(Mutex::new(HostInner { control: session, entry: HostEntry::new(8), ctl_tx, kill, slots: HashMap::new() }));
+        relay.hosts.lock().unwrap().insert([5u8; 32], host.clone());
+        let held = host.lock().unwrap();
+        let (_client, server) = duplex(4096);
+        let ws = WebSocketStream::from_raw_socket(crate::conn::Metered::new(Box::new(server) as Box<dyn Io>), Role::Server, None).await;
+        let guard = PreGuard { relay: relay.clone(), t: None };
+        let door = tokio::spawn(relay.clone().app_door(ws, [5u8; 32], "127.0.0.1".parse().unwrap(), guard));
+        tokio::time::sleep(Duration::from_millis(300)).await; // the door is now waiting for the host lock
+        assert!(relay.hosts.try_lock().is_ok(), "the table is free while the door waits for the host");
+        drop(held);
+        door.abort();
     }
 
     #[tokio::test]
-    async fn a_blocked_flush_ends_on_the_close_signal_and_on_its_deadline() {
-        let (mut ws, _peer_never_reads) = ws_pair(64).await;
-        ws.feed(Message::binary(vec![0u8; 10_000])).await.ok(); // queued, cannot drain into a 64-byte pipe nobody reads
-        let (tx, mut rx) = watch::channel(false);
+    async fn a_refused_data_socket_floor_ends_when_the_host_goes() {
+        let mut cfg = Config::new([0u8; 32]);
+        cfg.claim_wait = Duration::from_secs(600); cfg.refusal_delay = Duration::from_secs(5);
+        let relay = Relay::new(cfg, 0);
+        let (session, _c1) = ControlSession::new([0u8; 32], [1u8; 32], 0, 0, Policy { max_token_ttl_s: 3600, max_pipes: 8 });
+        let (ctl_tx, _ctl_rx) = mpsc::unbounded_channel();
+        let (kill, _kill_rx) = watch::channel(false);
+        let host = Arc::new(Mutex::new(HostInner { control: session, entry: HostEntry::new(8), ctl_tx, kill, slots: HashMap::new() }));
+        let (_client, server) = duplex(4096);
+        let ws = WebSocketStream::from_raw_socket(crate::conn::Metered::new(Box::new(server) as Box<dyn Io>), Role::Server, None).await;
+        let guard = PreGuard { relay: relay.clone(), t: None };
         let t = std::time::Instant::now();
-        let h = tokio::spawn(async move { let ok = Relay::flush_or_closed(&mut ws, &mut rx, Duration::from_secs(60)).await; (ok, ws) });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        tx.send(true).unwrap();
-        let (ok, mut ws) = tokio::time::timeout(Duration::from_secs(5), h).await.expect("the close signal ended the flush").unwrap();
-        assert!(!ok && t.elapsed() < Duration::from_secs(3));
-        let (_tx2, mut rx2) = watch::channel(false);
-        let t = std::time::Instant::now();
-        assert!(!Relay::flush_or_closed(&mut ws, &mut rx2, Duration::from_millis(200)).await);
-        assert!(t.elapsed() < Duration::from_secs(3), "the deadline ended it");
+        let task = tokio::spawn(relay.clone().host_door(ws, [9u8; 16], host.clone(), guard));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let _ = host.lock().unwrap().kill.send(true); // the host goes while the refusal floor (5 s here) is running
+        tokio::time::timeout(Duration::from_secs(3), task).await.expect("the floor ended with the host, not after 5 s").unwrap();
+        assert!(t.elapsed() < Duration::from_secs(3));
     }
 
     #[tokio::test]
-    async fn the_final_close_frame_cannot_hold_a_task_forever() {
-        let (mut ws, _peer_never_reads) = ws_pair(64).await;
-        ws.feed(Message::binary(vec![0u8; 10_000])).await.ok();
-        let t = std::time::Instant::now();
-        tokio::time::timeout(CLOSE_WAIT + Duration::from_secs(3), close_normal(&mut ws)).await.expect("close_normal is bounded");
-        assert!(t.elapsed() < CLOSE_WAIT + Duration::from_secs(2));
+    async fn a_data_socket_whose_slot_is_already_gone_is_refused_at_once() {
+        // the lookup found a waiting slot, then the app dropped it before the upgrade finished: nobody waits for this socket
+        let mut cfg = Config::new([0u8; 32]);
+        cfg.claim_wait = Duration::from_secs(600); cfg.refusal_delay = Duration::from_millis(50);
+        let relay = Relay::new(cfg, 0);
+        let (session, _c1) = ControlSession::new([0u8; 32], [1u8; 32], 0, 0, Policy { max_token_ttl_s: 3600, max_pipes: 8 });
+        let (ctl_tx, _ctl_rx) = mpsc::unbounded_channel();
+        let (kill, _kill_rx) = watch::channel(false);
+        let host = Arc::new(Mutex::new(HostInner { control: session, entry: HostEntry::new(8), ctl_tx, kill, slots: HashMap::new() }));
+        let (client, server) = duplex(4096);
+        let ws = WebSocketStream::from_raw_socket(crate::conn::Metered::new(Box::new(server) as Box<dyn Io>), Role::Server, None).await;
+        let guard = PreGuard { relay: relay.clone(), t: None };
+        let task = tokio::spawn(relay.clone().host_door(ws, [9u8; 16], host, guard));
+        tokio::time::timeout(Duration::from_secs(5), task).await.expect("refused at once, not after the claim wait").unwrap();
+        assert_eq!(relay.metrics.claims_failed.load(Ordering::Relaxed), 1);
+        drop(client);
     }
 
     #[test]

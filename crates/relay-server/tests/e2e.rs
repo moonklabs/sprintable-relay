@@ -531,3 +531,314 @@ async fn a_host_claim_is_refused_when_no_verification_slot_is_free() {
     app.ws.send(Message::binary(vec![7u8; 125])).await.ok();
     assert!(closes_within(&mut app.ws, Duration::from_secs(3)).await.is_some());
 }
+
+// ---- the same two tests on every door: reads that never wait, and writes that cannot finish ----------------------------
+
+#[derive(Clone, Copy, Debug)]
+enum Door { Control, App, HostData }
+
+/// Upgrades `path` over an in-memory pipe of `cap` bytes; returns the client end and the server task.
+async fn upgraded_over_pipe(r: &Arc<Relay>, path: &str, cap: usize) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
+    let (mut client, server) = tokio::io::duplex(cap);
+    let rr = r.clone();
+    let task = tokio::spawn(async move { rr.handle(Box::new(server), "127.0.0.1".parse().unwrap()).await });
+    client.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").as_bytes()).await.unwrap();
+    let mut head = Vec::new(); let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") { assert_eq!(client.read(&mut b).await.unwrap(), 1); head.push(b[0]); }
+    assert!(String::from_utf8_lossy(&head).contains("101"), "{}", String::from_utf8_lossy(&head));
+    (client, task)
+}
+fn masked_pings(n: usize) -> Vec<u8> { let mut v = Vec::with_capacity(n * 10); for _ in 0..n { v.extend_from_slice(&[0x89, 0x84, 0, 0, 0, 0, 1, 2, 3, 4]); } v }
+
+/// A relay whose step waits (C2, A2, claim) are 300 ms, with a host registered and an app admitted (so the data door has a slot);
+/// returns the path of `door` and what must stay alive while the test runs.
+async fn relay_for_door(door: Door) -> (Arc<Relay>, String, Vec<Box<dyn std::any::Any>>) {
+    let (r, addr) = start(|c| { c.c2_wait = Duration::from_millis(300); c.a2_wait = Duration::from_millis(300); c.claim_wait = Duration::from_millis(300); c.half_open = Duration::from_secs(30); c.idle = Duration::from_secs(60); }).await;
+    match door {
+        Door::Control => (r, "/r/v1/host".into(), vec![]),
+        Door::App => { let host = register(addr, "h1").await; let hid = p::host_id(&p::pub_raw(&host.sk)); (r, format!("/r/v1/a/{}", hex::encode(hid)), vec![Box::new(host)]) }
+        Door::HostData => {
+            let mut host = register(addr, "h1").await;
+            let app = app_connect(addr, &host, "a1").await;
+            let c4 = next_bin(&mut host.ws).await.unwrap();
+            (r, format!("/r/v1/h/{}", hex::encode(&c4[1..17])), vec![Box::new(host), Box::new(app)])
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn on_every_door_a_flood_of_ready_pings_cannot_outrun_the_step_deadline() {
+    for door in [Door::Control, Door::App, Door::HostData] {
+        let (r, path, _alive) = relay_for_door(door).await;
+        let (mut client, task) = upgraded_over_pipe(&r, &path, 256 << 20).await;
+        let t0 = Instant::now();
+        client.write_all(&masked_pings(3_000_000)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), task).await.unwrap_or_else(|_| panic!("{door:?}: the connection did not end")).unwrap();
+        assert!(t0.elapsed() >= Duration::from_millis(200) && t0.elapsed() < Duration::from_millis(1500), "{door:?}: ended at the deadline (0.3 s), not early and not after chewing the flood: {:?}", t0.elapsed());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn on_every_door_a_ping_answer_that_cannot_be_written_ends_with_the_step() {
+    for door in [Door::Control, Door::App, Door::HostData] {
+        let (r, path, _alive) = relay_for_door(door).await;
+        let (mut client, task) = upgraded_over_pipe(&r, &path, 4096).await;
+        let t0 = Instant::now();
+        let w = tokio::spawn(async move { let _ = client.write_all(&masked_pings(200_000)).await; client });
+        tokio::time::timeout(Duration::from_secs(10), task).await.unwrap_or_else(|_| panic!("{door:?}: the connection did not end")).unwrap();
+        assert!(t0.elapsed() >= Duration::from_millis(200) && t0.elapsed() < Duration::from_millis(3500), "{door:?}: {:?}", t0.elapsed());
+        w.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_every_door_an_endless_run_of_empty_fragments_cannot_outrun_the_step_deadline() {
+    for door in [Door::Control, Door::App, Door::HostData] {
+        let (r, path, _alive) = relay_for_door(door).await;
+        let (mut client, task) = upgraded_over_pipe(&r, &path, 64 << 10).await;
+        let t0 = Instant::now();
+        // one non-final binary frame, then continuation frames that add nothing and never end the message, kept coming
+        let w = tokio::spawn(async move {
+            let (first, more) = ([0x02u8, 0x80, 0, 0, 0, 0], [0x00u8, 0x80, 0, 0, 0, 0]);
+            let mut chunk = first.to_vec(); for _ in 0..10_000 { chunk.extend_from_slice(&more); }
+            let mut more_chunk = Vec::new(); for _ in 0..10_000 { more_chunk.extend_from_slice(&more); }
+            if client.write_all(&chunk).await.is_err() { return; }
+            loop { if client.write_all(&more_chunk).await.is_err() { return; } }
+        });
+        tokio::time::timeout(Duration::from_secs(10), task).await.unwrap_or_else(|_| panic!("{door:?}: the connection did not end")).unwrap();
+        assert!(t0.elapsed() >= Duration::from_millis(200) && t0.elapsed() < Duration::from_millis(800), "{door:?}: ended at the deadline (0.3 s), not after chewing fragments: {:?}", t0.elapsed());
+        w.abort();
+    }
+}
+
+// ---- handshake steps and registration cleanup (control door) ----------------------------------------------------------
+
+#[tokio::test]
+async fn pings_do_not_extend_the_c8_wait_either() {
+    let (_r, addr) = start(|c| { c.c2_wait = Duration::from_secs(20); c.c8_wait = Duration::from_millis(500); }).await;
+    let sk = key("h1");
+    let mut ws = connect(addr, "/r/v1/host").await.unwrap();
+    let c1 = next_bin(&mut ws).await.unwrap();
+    let nonce: [u8; 32] = c1[2..34].try_into().unwrap(); let relay_ms = u64::from_be_bytes(c1[34..42].try_into().unwrap());
+    let pub_h = p::pub_raw(&sk); let aud = p::aud_hash(AUTH);
+    let sig = p::sign_low_s(&sk, &p::reg_sign_input(&aud, &nonce, &pub_h, relay_ms));
+    ws.send(Message::binary(p::c2(&pub_h, &sig, 0))).await.unwrap();
+    assert_eq!(next_bin(&mut ws).await.unwrap()[0], 3);
+    let t0 = Instant::now();
+    let mut closed = false;
+    while t0.elapsed() < Duration::from_secs(6) {
+        if ws.send(Message::Ping(vec![0u8; 8].into())).await.is_err() { closed = true; break; }
+        if let Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) = tokio::time::timeout(Duration::from_millis(50), ws.next()).await { closed = true; break; }
+    }
+    assert!(closed && t0.elapsed() >= Duration::from_millis(350) && t0.elapsed() < Duration::from_millis(1500), "C8 never came; closed at the C8 deadline (0.5 s), neither early nor late: {:?}", t0.elapsed());
+}
+
+#[tokio::test]
+async fn an_open_control_connection_is_not_closed_by_a_handshake_deadline() {
+    let (_r, addr) = start(|_| {}).await; // handshake waits are 0.8 s in these tests
+    let mut host = register(addr, "h1").await;
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    host.ws.send(Message::Ping(vec![1u8].into())).await.unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(3), host.ws.next()).await;
+    assert!(matches!(got, Ok(Some(Ok(Message::Pong(_))))), "still open and answering: {:?}", got.map(|g| g.map(|r| r.map(|m| m.is_close()))));
+}
+
+#[tokio::test]
+async fn a_dropped_control_task_takes_its_registration_with_it() {
+    // the accept loop here keeps the join handles so the test can abort a connection task, as a runtime shutdown or a caller would
+    let mut cfg = Config::new(p::aud_hash(AUTH));
+    cfg.c2_wait = Duration::from_secs(20); cfg.c8_wait = Duration::from_secs(20);
+    let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let relay = Relay::new(cfg, wall);
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let handles = Arc::new(std::sync::Mutex::new(Vec::new()));
+    { let (r, h) = (relay.clone(), handles.clone());
+      tokio::spawn(async move { loop { let (sk, peer) = l.accept().await.unwrap(); let r = r.clone(); h.lock().unwrap().push(tokio::spawn(async move { r.handle(Box::new(sk), peer.ip()).await })); } }); }
+    let _host = register(addr, "h1").await;
+    assert_eq!(relay.host_count(), 1);
+    for h in handles.lock().unwrap().iter() { h.abort(); }
+    let end = tokio::time::Instant::now() + Duration::from_secs(10);
+    while relay.host_count() != 0 { assert!(tokio::time::Instant::now() < end, "the registration outlived its task"); tokio::time::sleep(Duration::from_millis(20)).await; }
+}
+
+#[tokio::test]
+async fn pings_do_not_extend_the_c2_deadline() {
+    let (_r, addr) = start(|c| { c.c2_wait = Duration::from_millis(1500); }).await;
+    let mut ws = connect(addr, "/r/v1/host").await.unwrap();
+    let _c1 = next_bin(&mut ws).await.unwrap();
+    let t0 = Instant::now();
+    let mut closed = false;
+    while t0.elapsed() < Duration::from_secs(6) {
+        if ws.send(Message::Ping(vec![].into())).await.is_err() { closed = true; break; }
+        match tokio::time::timeout(Duration::from_millis(400), ws.next()).await {
+            Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => { closed = true; break; }
+            _ => {}
+        }
+    }
+    assert!(closed, "still open after 6 s of pings");
+    assert!(t0.elapsed() >= Duration::from_millis(1200) && t0.elapsed() < Duration::from_millis(2600), "closed at the absolute deadline (1.5 s), neither early nor late: {:?}", t0.elapsed());
+}
+
+#[tokio::test]
+async fn an_app_waiting_for_the_host_gets_its_pings_answered() {
+    // before the pipe stands, the app socket's pings are answered through the same module as everywhere else
+    let (_r, addr) = start(|c| { c.half_open = Duration::from_secs(30); }).await;
+    let host = register(addr, "h1").await;
+    let mut app = app_connect(addr, &host, "a1").await;
+    app.ws.send(Message::Ping(vec![7u8].into())).await.unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(3), async { loop { match app.ws.next().await { Some(Ok(Message::Pong(p))) => return Some(p), Some(Ok(_)) => continue, _ => return None } } }).await;
+    assert_eq!(got.ok().flatten().map(|p| p.to_vec()), Some(vec![7u8]), "the pong came back");
+}
+
+#[tokio::test]
+async fn data_keeps_a_pipe_alive_past_idle_and_silence_ends_it() {
+    // idle 600 ms: a message every 250 ms for 2.5 s keeps it open (data moves the pipe's deadline), then 600 ms of nothing ends it
+    let (_r, addr) = start(|c| c.idle = Duration::from_millis(600)).await;
+    let mut host = register(addr, "h1").await;
+    let mut app = app_connect(addr, &host, "a1").await;
+    let c4 = next_bin(&mut host.ws).await.unwrap();
+    let mut data = host_claim(addr, &host, &c4).await;
+    for i in 0..10u8 {
+        data.send(Message::binary(vec![i])).await.unwrap();
+        assert_eq!(next_bin(&mut app.ws).await.expect("still open while data flows"), vec![i]);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let t = closes_within(&mut app.ws, Duration::from_secs(3)).await.expect("idle close after the last message");
+    assert!(t < Duration::from_millis(1200), "{t:?}");
+}
+
+#[tokio::test]
+async fn the_half_open_wait_has_its_own_deadline_not_the_a2_one() {
+    // a2_wait is 300 ms, half_open 3 s: an admitted app waiting for the host is still there after 1 s, and answers a ping
+    let (_r, addr) = start(|c| { c.a2_wait = Duration::from_millis(300); c.half_open = Duration::from_secs(3); }).await;
+    let host = register(addr, "h1").await;
+    let mut app = app_connect(addr, &host, "a1").await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    app.ws.send(Message::Ping(vec![9u8].into())).await.unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(2), async { loop { match app.ws.next().await { Some(Ok(Message::Pong(p))) => return Some(p), Some(Ok(_)) => continue, _ => return None } } }).await;
+    assert!(matches!(got, Ok(Some(_))), "still waiting for the host after the A2 time: {:?}", got.is_ok());
+    // and the half-open end itself still comes: 3 s after admission (a short one here)
+    let (_r2, addr2) = start(|c| { c.a2_wait = Duration::from_secs(10); c.half_open = Duration::from_millis(500); }).await;
+    let host2 = register(addr2, "h2").await;
+    let mut app2 = app_connect(addr2, &host2, "a2").await;
+    let t = closes_within(&mut app2.ws, Duration::from_secs(4)).await.expect("closed at the half-open end");
+    assert!(t < Duration::from_millis(1500), "{t:?}");
+}
+
+#[tokio::test]
+async fn a_host_data_socket_waiting_for_its_claim_ends_when_the_host_goes() {
+    let (_r, addr) = start(|c| { c.claim_wait = Duration::from_secs(30); c.half_open = Duration::from_secs(30); }).await;
+    let mut host = register(addr, "h1").await;
+    let _app = app_connect(addr, &host, "a1").await;
+    let c4 = next_bin(&mut host.ws).await.unwrap();
+    let conn: [u8; 16] = c4[1..17].try_into().unwrap();
+    let mut data = connect(addr, &format!("/r/v1/h/{}", hex::encode(conn))).await.unwrap(); // no claim sent
+    let _ = host.ws.close(None).await; drop(host);
+    assert!(closes_within(&mut data, Duration::from_secs(5)).await.is_some(), "the data socket did not follow the host out");
+}
+
+#[tokio::test]
+async fn a_refused_claim_s_timing_floor_ends_when_the_host_goes() {
+    let (_r, addr) = start(|c| { c.refusal_delay = Duration::from_secs(20); c.claim_wait = Duration::from_secs(30); c.half_open = Duration::from_secs(60); }).await;
+    let mut host = register(addr, "h1").await;
+    let _app = app_connect(addr, &host, "a1").await;
+    let c4 = next_bin(&mut host.ws).await.unwrap();
+    let conn: [u8; 16] = c4[1..17].try_into().unwrap();
+    let mut data = connect(addr, &format!("/r/v1/h/{}", hex::encode(conn))).await.unwrap();
+    data.send(Message::binary(vec![0u8; 97])).await.unwrap(); // not a valid claim: refused, but only after the floor
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _ = host.ws.close(None).await; drop(host);
+    assert!(closes_within(&mut data, Duration::from_secs(5)).await.is_some(), "the floor outlived the host");
+}
+
+async fn abortable_relay(tune: impl FnOnce(&mut Config)) -> (Arc<Relay>, SocketAddr, Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>) {
+    let mut cfg = Config::new(p::aud_hash(AUTH));
+    cfg.half_open = Duration::from_secs(60); cfg.c2_wait = Duration::from_secs(20); cfg.c8_wait = Duration::from_secs(20);
+    tune(&mut cfg);
+    let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let relay = Relay::new(cfg, wall);
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let handles = Arc::new(std::sync::Mutex::new(Vec::new()));
+    { let (r, h) = (relay.clone(), handles.clone());
+      tokio::spawn(async move { loop { let (sk, peer) = l.accept().await.unwrap(); let r = r.clone(); h.lock().unwrap().push(tokio::spawn(async move { r.handle(Box::new(sk), peer.ip()).await })); } }); }
+    (relay, addr, handles)
+}
+async fn until_true(what: &str, mut f: impl FnMut() -> bool) {
+    let end = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !f() { assert!(tokio::time::Instant::now() < end, "{what}"); tokio::time::sleep(Duration::from_millis(20)).await; }
+}
+
+#[tokio::test]
+async fn a_dropped_app_task_gives_its_slot_back_and_a_dropped_pipe_task_its_gauge() {
+    let (relay, addr, handles) = abortable_relay(|_| {}).await;
+    let mut host = register(addr, "h1").await;
+    let _app = app_connect(addr, &host, "a1").await;
+    let c4 = next_bin(&mut host.ws).await.unwrap();
+    until_true("a slot while the app waits", || relay.slot_count() == 1).await;
+    // 1) dropped while waiting for the host's data socket
+    let before = handles.lock().unwrap().len();
+    for h in handles.lock().unwrap().iter().skip(1).take(before) { h.abort(); } // every task except the control door (the first)
+    until_true("the slot outlived its app task", || relay.slot_count() == 0).await;
+    // 2) dropped while a pipe stands
+    let mut app2 = app_connect(addr, &host, "a2").await;
+    let c4b = next_bin(&mut host.ws).await.unwrap();
+    let mut data = host_claim(addr, &host, &c4b).await;
+    data.send(Message::binary(vec![1u8])).await.unwrap();
+    assert_eq!(next_bin(&mut app2.ws).await.unwrap(), vec![1]);
+    assert_eq!(relay.metrics.pipes_open.load(std::sync::atomic::Ordering::Relaxed), 1);
+    for h in handles.lock().unwrap().iter().skip(1) { h.abort(); }
+    until_true("the pipe gauge outlived its task", || relay.metrics.pipes_open.load(std::sync::atomic::Ordering::Relaxed) == 0).await;
+    until_true("the slot outlived its pipe task", || relay.slot_count() == 0).await;
+    let _ = c4;
+}
+
+#[tokio::test]
+async fn the_first_message_counts_as_data_from_when_it_arrived_not_from_the_claim() {
+    // idle 800 ms: the app's first message comes at t0, the host claims at t0 + 500 ms, the pipe must end near t0 + 800 ms
+    let (_r, addr) = start(|c| { c.idle = Duration::from_millis(800); c.half_open = Duration::from_secs(30); }).await;
+    let mut host = register(addr, "h1").await;
+    let mut app = app_connect(addr, &host, "a1").await;
+    let c4 = next_bin(&mut host.ws).await.unwrap();
+    app.ws.send(Message::binary(vec![7u8; 125])).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut data = host_claim(addr, &host, &c4).await;
+    assert_eq!(next_bin(&mut data).await.unwrap().len(), 125, "the stored first message is delivered");
+    let claimed = Instant::now();
+    assert!(closes_within(&mut app.ws, Duration::from_secs(4)).await.is_some());
+    assert!(claimed.elapsed() < Duration::from_millis(650), "idle ran from the first message, not from the claim: {:?}", claimed.elapsed());
+}
+
+#[tokio::test]
+async fn an_app_waiting_to_send_its_a2_ends_when_the_host_goes() {
+    let (_r, addr) = start(|c| { c.a2_wait = Duration::from_secs(30); }).await;
+    let mut host = register(addr, "h1").await;
+    let hid = p::host_id(&p::pub_raw(&host.sk));
+    let mut app = connect(addr, &format!("/r/v1/a/{}", hex::encode(hid))).await.unwrap();
+    assert_eq!(next_bin(&mut app).await.unwrap().len(), 42); // A1; no A2 follows
+    let _ = host.ws.close(None).await; drop(host);
+    assert!(closes_within(&mut app, Duration::from_secs(5)).await.is_some(), "the app waited out the A2 time although the host was gone");
+}
+
+#[tokio::test]
+async fn an_open_control_connection_that_goes_silent_ends_and_one_that_keeps_pinging_does_not() {
+    let (r, addr) = start(|c| { c.control_liveness = Duration::from_millis(900); }).await;
+    let mut a = register(addr, "h1").await;
+    let mut b = register(addr, "h2").await;
+    // b pings every 300 ms for 2.4 s; a says nothing
+    let t0 = Instant::now();
+    let mut a_closed_at = None;
+    while t0.elapsed() < Duration::from_millis(2400) {
+        b.ws.send(Message::Ping(vec![1u8].into())).await.unwrap();
+        tokio::select! {
+            m = b.ws.next() => { assert!(matches!(m, Some(Ok(Message::Pong(_)))), "the pinging host stays open: {:?}", m.map(|m| m.map(|x| x.is_close()))); }
+            _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+        }
+        if a_closed_at.is_none() { if let Ok(Some(m)) = tokio::time::timeout(Duration::from_millis(1), a.ws.next()).await { if matches!(m, Ok(Message::Close(_)) | Err(_)) { a_closed_at = Some(t0.elapsed()); } } }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let at = a_closed_at.expect("the silent control connection was never ended");
+    assert!(at >= Duration::from_millis(700) && at < Duration::from_millis(2000), "ended after about the liveness time: {at:?}");
+    assert_eq!(r.host_count(), 1, "only the silent host's registration went");
+}
