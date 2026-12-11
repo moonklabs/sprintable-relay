@@ -10,7 +10,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with: { toolchain: stable }
       - name: unit and integration tests
         run: cargo test --workspace --locked
       - name: test vectors are reproducible (committed file == regenerated file)
@@ -34,8 +35,11 @@ jobs:
       # The image that was just checked, as a file: dev deployment loads it (docker load) and pins the image id printed here.
       - name: save the checked image (linux/amd64) with its id and checksum
         run: |
-          docker save sprintable-relay:check | gzip -n > "$RUNNER_TEMP/relay-image-linux-amd64.tar.gz"
-          mkdir -p image-out && mv "$RUNNER_TEMP/relay-image-linux-amd64.tar.gz" image-out/
+          # no pipe: a failing `docker save` must stop the step (the default shell has no pipefail)
+          docker save -o "$RUNNER_TEMP/relay-image.tar" sprintable-relay:check
+          mkdir -p image-out
+          gzip -n -c "$RUNNER_TEMP/relay-image.tar" > image-out/relay-image-linux-amd64.tar.gz
+          [ -s image-out/relay-image-linux-amd64.tar.gz ]
           ( cd image-out && sha256sum relay-image-linux-amd64.tar.gz > relay-image-linux-amd64.tar.gz.sha256 )
           {
             echo "image id: $(docker image inspect sprintable-relay:check --format '{{.Id}}')"
@@ -51,7 +55,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with: { toolchain: stable }
       - run: cargo install cargo-audit --locked
       - run: cargo audit
   secrets:

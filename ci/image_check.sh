@@ -6,7 +6,8 @@ set -eu
 TAG="${1:-sprintable-relay:check}"
 NAME="relay-image-check-$$"
 PORT="${IMAGE_CHECK_PORT:-18080}"
-cleanup() { docker rm -f "$NAME" >/dev/null 2>&1 || true; }
+mfile="$(mktemp)"
+cleanup() { docker rm -f "$NAME" >/dev/null 2>&1 || true; rm -f "$mfile"; }
 trap cleanup EXIT
 if [ "${SKIP_BUILD:-0}" = 1 ]; then docker image inspect "$TAG" >/dev/null 2>&1 || docker pull "$TAG"; else docker build -t "$TAG" .; fi
 
@@ -29,9 +30,9 @@ done
 # the first column of the process list is the user (a uid or a name); an empty or root answer fails
 uid="$(docker top "$NAME" | sed -n 2p | awk '{print $1}')"
 case "$uid" in ""|0|root) echo "FAIL: cannot show a non-root user for the process (got '$uid')"; exit 1;; esac
-# a failed or non-2xx transfer stops here (--fail) instead of feeding half an answer to grep
-metrics="$(curl -sf -m 3 "http://127.0.0.1:$PORT/metrics")" || { echo "FAIL: /metrics did not answer 2xx in full"; exit 1; }
-printf '%s\n' "$metrics" | grep -qx 'relay_hosts 0' || { echo "FAIL: /metrics has no 'relay_hosts 0' line"; exit 1; }
+# exactly 200 (a redirect is not an answer) and the whole transfer (curl exits 0); then the exact line
+mcode="$(curl -s -m 3 -o "$mfile" -w '%{http_code}' "http://127.0.0.1:$PORT/metrics")" && [ "$mcode" = 200 ] || { echo "FAIL: /metrics did not answer 200 in full (code '${mcode:-none}')"; exit 1; }
+grep -qx 'relay_hosts 0' "$mfile" || { echo "FAIL: /metrics has no 'relay_hosts 0' line"; exit 1; }
 [ "$(docker inspect "$NAME" --format '{{.HostConfig.ReadonlyRootfs}}')" = true ]
 size="$(docker image inspect "$TAG" --format '{{.Size}}')"
 echo "image ok: user=$user uid=$uid size=$size bytes"
