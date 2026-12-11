@@ -3,6 +3,8 @@
 //! reading `wall` (both in milliseconds) and the durable side is behind the `Durable` trait.
 //! `model/clock_model.py` is the executable reference; `tests/clock_equiv.rs` replays its traces.
 
+pub mod source;
+
 use std::collections::HashMap;
 
 pub const SEC: i64 = 1000;
@@ -126,10 +128,13 @@ impl<D: Durable> RevClock<D> {
     /// New revocation. `None` = refused (503, phone retries). Returns the stored `until` otherwise.
     pub fn revoke(&mut self, t: i64, key: u64) -> Option<i64> {
         if self.reject_new { return None; }
-        let u = self.safe_now(t) + REV_LIFE;
-        let stored = self.disk.get(key).map_or(u, |old| old.max(u));
-        self.disk.put(key, stored); // durable before the caller answers 204
-        self.mem.insert(key, stored);
+        let sn = self.safe_now(t);
+        // spec §5 (R6-M2): a key that is still revoked (stored until > safe_now) is answered at once. Nothing is written
+        // (a replay cannot grow the file) and the expiry is not extended.
+        if let Some(old) = self.disk.get(key) { if old > sn { return Some(old); } }
+        let Some(u) = sn.checked_add(REV_LIFE) else { return None }; // an expiry that does not fit is refused, never wrapped
+        self.disk.put(key, u); // durable before the caller answers 204
+        self.mem.insert(key, u);
         Some(u)
     }
 
