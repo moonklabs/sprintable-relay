@@ -950,6 +950,9 @@ async fn a_frame_sent_while_the_signature_is_out_is_not_lost_and_ends_the_socket
     ws.send(Message::binary(vec![1u8, 2, 3])).await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(r.host_count(), 0, "nothing registers while the check is out");
+    // the frame was NOT read and answered with a close while the check is out (the old behaviour closed at once): nothing arrives in this window.
+    // A slow machine can only make this pass more easily, never fail it - the window is a bound on a negative, not a budget for a result.
+    assert!(tokio::time::timeout(Duration::from_millis(500), ws.next()).await.is_err(), "no close and no frame while the check is out");
     drop(held);
     assert!(closes_normal_within(&mut ws, Duration::from_secs(5)).await.is_some(), "the junk frame ends the socket once the check is done");
     wait_permits_back(&r, 1).await;
