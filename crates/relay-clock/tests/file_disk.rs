@@ -461,3 +461,29 @@ fn a_clock_mark_whose_rename_went_through_but_whose_directory_sync_failed_is_not
     drop(f);
     assert_eq!(open(&d).hwm(), Some(T0 + 120_000));
 }
+
+#[test]
+fn a_folder_entry_that_cannot_be_read_stops_the_open_it_is_not_skipped() {
+    // HIGH 2 of round 1: a revocation file the listing failed on must not be treated as "no such file" (its keys would be delivered again).
+    use relay_clock::file_disk::Limits;
+    let d = Dir::new();
+    { let mut f = open(&d); f.set_hwm(T0); assert!(f.put(7, T0 + REV_LIFE, T0)); }
+    for n in [0u32, 1, 2] {
+        let r = FileDisk::open_with(&d.0, Limits { fault: Some((Step::ReadDirEntry, n)), ..Limits::new(80_000_000) });
+        assert!(matches!(r, Err(OpenError::Io(_))), "the {n}th entry failed to read and the open went on");
+    }
+    let f = FileDisk::open_with(&d.0, Limits::new(80_000_000)).unwrap();
+    assert_eq!(f.get(7), Some(T0 + REV_LIFE));
+}
+
+#[test]
+fn a_folder_owned_by_someone_else_is_refused() {
+    use relay_clock::file_disk::Limits;
+    use std::os::unix::fs::MetadataExt;
+    let d = Dir::new();
+    { let _ = open(&d); }
+    let mine = std::fs::metadata(&d.0).unwrap().uid();
+    let r = FileDisk::open_with(&d.0, Limits { owner_uid: Some(mine.wrapping_add(1)), ..Limits::new(80_000_000) });
+    assert!(matches!(r, Err(OpenError::UnsafeDir(_))), "a folder owned by another user was accepted");
+    assert!(FileDisk::open_with(&d.0, Limits { owner_uid: Some(mine), ..Limits::new(80_000_000) }).is_ok());
+}

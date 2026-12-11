@@ -36,6 +36,19 @@ const DAY_MS: i64 = 86_400_000;
 /// The table limit of spec section 5: at this many distinct keys new revocations are refused (503); existing ones stay.
 pub const MAX_ENTRIES: usize = 1_000_000;
 
+/// What `FileDisk::open_with` is told: the size and table limits and who must own the folder (`None` = the user running this process).
+pub struct Limits {
+    pub max_bytes: u64,
+    pub max_entries: usize,
+    pub owner_uid: Option<u32>,
+    /// Test hook: the `n`-th time `step` is reached while opening it fails (0 = the first).
+    #[doc(hidden)]
+    pub fault: Option<(Step, u32)>,
+}
+impl Limits {
+    pub fn new(max_bytes: u64) -> Limits { Limits { max_bytes, max_entries: MAX_ENTRIES, owner_uid: None, fault: None } }
+}
+
 #[derive(Debug)]
 pub enum OpenError {
     Io(io::Error),
@@ -73,11 +86,11 @@ impl From<io::Error> for OpenError { fn from(e: io::Error) -> Self { OpenError::
 
 /// The places a write can fail (for tests: `FileDisk::inject`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Step { Create, HeaderWrite, HeaderSync, DirSync, AppendWrite, AppendSync, HwmWrite, HwmSync, HwmRename, Unlink, Truncate }
+pub enum Step { ReadDirEntry, Create, HeaderWrite, HeaderSync, DirSync, AppendWrite, AppendSync, HwmWrite, HwmSync, HwmRename, Unlink, Truncate }
 impl Step {
     fn reason(self) -> &'static str {
         match self {
-            Step::Create => "create", Step::HeaderWrite | Step::AppendWrite => "append", Step::HeaderSync | Step::AppendSync => "fsync",
+            Step::ReadDirEntry => "readdir", Step::Create => "create", Step::HeaderWrite | Step::AppendWrite => "append", Step::HeaderSync | Step::AppendSync => "fsync",
             Step::DirSync => "dir_fsync", Step::HwmWrite | Step::HwmSync | Step::HwmRename => "hwm", Step::Unlink => "unlink", Step::Truncate => "truncate",
         }
     }
@@ -178,17 +191,24 @@ fn sync_dir(dir: &Path) -> io::Result<()> { File::open(dir)?.sync_all() }
 
 impl FileDisk {
     /// Opens (and recovers) the directory; creates it (mode 0700) when it does not exist.
-    pub fn open(dir: &Path, max_bytes: u64) -> Result<FileDisk, OpenError> { Self::open_with_limits(dir, max_bytes, MAX_ENTRIES) }
+    pub fn open(dir: &Path, max_bytes: u64) -> Result<FileDisk, OpenError> { Self::open_with(dir, Limits::new(max_bytes)) }
 
     /// `open` with the table limit given (tests use a small one).
     pub fn open_with_limits(dir: &Path, max_bytes: u64, max_entries: usize) -> Result<FileDisk, OpenError> {
+        Self::open_with(dir, Limits { max_entries, ..Limits::new(max_bytes) })
+    }
+
+    /// `open` with every knob: the byte and table limits, the user that must own the folder, and (tests) a fault at a step of opening.
+    pub fn open_with(dir: &Path, limits: Limits) -> Result<FileDisk, OpenError> {
+        let Limits { max_bytes, max_entries, owner_uid, fault } = limits;
+        let mut faults = Faults { at: fault, ..Faults::default() };
         if !dir.exists() { fs::create_dir_all(dir)?; fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?; }
         // Anyone who can add or delete files here can make a revoked key deliverable again after a restart: the folder must be ours alone.
         let md = fs::metadata(dir)?;
         if !md.is_dir() { return Err(OpenError::UnsafeDir("not a directory".into())); }
         if md.mode() & 0o022 != 0 { return Err(OpenError::UnsafeDir(format!("mode {:o} lets group or others change it", md.mode() & 0o777))); }
         // SAFETY: geteuid has no arguments and cannot fail.
-        if md.uid() != unsafe { libc::geteuid() } { return Err(OpenError::UnsafeDir("owned by another user".into())); }
+        if md.uid() != owner_uid.unwrap_or(unsafe { libc::geteuid() }) { return Err(OpenError::UnsafeDir("owned by another user".into())); }
         let lock = OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(dir.join(".lock"))?;
         // SAFETY: a valid open file descriptor and a plain flock request.
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
@@ -204,7 +224,7 @@ impl FileDisk {
         // an entry that cannot be listed is an error, not "no file": a skipped revocation file would revive its keys
         let mut names: Vec<String> = Vec::new();
         for e in fs::read_dir(dir)? {
-            let e = e?;
+            let e = faults.hit(Step::ReadDirEntry).and_then(|_| e)?;
             if let Ok(n) = e.file_name().into_string() {
                 if day_of(&n).is_some() {
                     if !fs::symlink_metadata(e.path())?.file_type().is_file() { return Err(OpenError::NotRegular(n)); }
@@ -240,7 +260,7 @@ impl FileDisk {
             files.insert(day_of(&n).unwrap().to_string(), FileState { len: new_len, max_until, dirty: false });
         }
         if idx.len() > max_entries { return Err(OpenError::TooManyEntries(idx.len())); }
-        Ok(FileDisk { dir: dir.to_path_buf(), _lock: lock, files, idx, hwm, want_hwm: hwm, failed: None, max_bytes, max_entries, total, faults: Faults::default() })
+        Ok(FileDisk { dir: dir.to_path_buf(), _lock: lock, files, idx, hwm, want_hwm: hwm, failed: None, max_bytes, max_entries, total, faults })
     }
 
     pub fn total_bytes(&self) -> u64 { self.total }
