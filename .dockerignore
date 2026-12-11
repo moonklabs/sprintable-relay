@@ -6,6 +6,7 @@ tools
 ci
 .env
 .env.*
+.envrc
 *.pem
 *.key
 *.p12
