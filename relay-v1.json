@@ -129,7 +129,7 @@
   },
   "first_message": {
     "allowed": [
-      125,
+      141,
       51
     ],
     "cases": [
@@ -138,7 +138,7 @@
         "ok": true
       },
       {
-        "len": 125,
+        "len": 141,
         "ok": true
       },
       {
@@ -150,11 +150,15 @@
         "ok": false
       },
       {
-        "len": 124,
+        "len": 125,
         "ok": false
       },
       {
-        "len": 126,
+        "len": 140,
+        "ok": false
+      },
+      {
+        "len": 142,
         "ok": false
       },
       {
