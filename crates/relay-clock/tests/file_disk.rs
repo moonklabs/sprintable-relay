@@ -261,3 +261,42 @@ fn a_record_is_not_removed_when_the_hwm_write_that_must_come_first_fails() {
     c.tick(due + 1000, T0 + due + 1000, true);
     assert!(c.disk_mut().get(1).is_some(), "removed although hwm >= safe_now is not durable");
 }
+
+// The spec's core property: a revocation is on the disk BEFORE the caller answers 204. `put` may only return true after the record was
+// written and then synced, in that order; the clock mark is written, synced, renamed, and the directory synced, in that order. The disk
+// code records every step it reaches, so a change that drops or reorders a step shows here. (That the step really ends in `fdatasync`
+// is checked on Linux with strace in the whole-code review, not here: it is not observable in-process.)
+#[test]
+fn a_put_that_returns_true_wrote_the_record_and_then_synced_it_and_a_new_file_got_its_header_and_directory_synced_first() {
+    let d = Dir::new();
+    let mut f = open(&d);
+    f.clear_trace();
+    assert!(f.put(1, T0 + REV_LIFE, T0)); // first record of a new day file
+    assert_eq!(f.trace(), &[Step::Create, Step::HeaderWrite, Step::HeaderSync, Step::DirSync, Step::AppendWrite, Step::AppendSync]);
+    f.clear_trace();
+    assert!(f.put(2, T0 + REV_LIFE, T0 + 1)); // the same day file
+    assert_eq!(f.trace(), &[Step::AppendWrite, Step::AppendSync]);
+    f.clear_trace();
+    assert!(f.put(3, T0 + REV_LIFE, T0 + DAY)); // the next day: a new file again
+    assert_eq!(f.trace(), &[Step::Create, Step::HeaderWrite, Step::HeaderSync, Step::DirSync, Step::AppendWrite, Step::AppendSync]);
+}
+
+#[test]
+fn the_clock_mark_is_written_synced_renamed_and_the_directory_synced_in_that_order() {
+    let d = Dir::new();
+    let mut f = open(&d);
+    f.clear_trace();
+    f.set_hwm(T0);
+    assert_eq!(f.trace(), &[Step::HwmWrite, Step::HwmSync, Step::HwmRename, Step::DirSync]);
+}
+
+#[test]
+fn a_put_whose_sync_failed_answers_false_and_the_trace_stops_at_the_sync() {
+    let d = Dir::new();
+    let mut f = open(&d);
+    assert!(f.put(1, T0 + REV_LIFE, T0));
+    f.clear_trace();
+    f.inject(Step::AppendSync, 0);
+    assert!(!f.put(2, T0 + REV_LIFE, T0 + 1));
+    assert_eq!(f.trace(), &[Step::AppendWrite, Step::AppendSync]);
+}
