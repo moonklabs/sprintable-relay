@@ -8,14 +8,18 @@
 # TLS is either terminated in front (plain listener, the default here) or by the relay itself: mount a certificate and a key
 # and set RELAY_TLS_CERT / RELAY_TLS_KEY. Probe `GET /ready` from outside (the image has no shell and no curl).
 
-FROM rust:1.98-slim-bookworm AS build
+# Both bases are pinned by digest so that one locked checkout gives one image. To move them: `docker buildx imagetools inspect <tag>`.
+FROM rust:1.98-slim-bookworm@sha256:ff521445a372125ed4f76e1453a1f8098f2d05332d1601d30db1c1f62757e730 AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 RUN cargo build --release --locked -p relay-server --bin relay \
  && strip target/release/relay
 
-FROM gcr.io/distroless/cc-debian12:nonroot
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
+LABEL org.opencontainers.image.source="https://github.com/moonklabs/sprintable-relay" \
+      org.opencontainers.image.description="Sprintable relay: an independent relay server for the phone-to-computer connection" \
+      org.opencontainers.image.licenses="AGPL-3.0-only"
 COPY --from=build /src/target/release/relay /relay
 # inside a container the listener must not be bound to loopback only
 ENV RELAY_LISTEN=0.0.0.0:8080
