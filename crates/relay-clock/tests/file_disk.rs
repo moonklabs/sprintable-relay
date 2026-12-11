@@ -169,8 +169,9 @@ fn an_hwm_that_cannot_be_written_fails_closed_and_the_old_value_stays() {
         assert!(f.failed().is_some(), "{step:?}"); assert_eq!(f.hwm(), Some(T0), "{step:?}: memory ran ahead of the disk");
         // the file on disk is still a whole, valid hwm file (the replacement is atomic: a failed one never leaves a torn file)
         assert_eq!(std::fs::read(d.0.join("clock.hwm")).unwrap().len(), 24, "{step:?}: clock.hwm is torn");
-        f.retry(); assert!(f.failed().is_none(), "{step:?}");
-        drop(f); assert_eq!(open(&d).hwm(), Some(T0), "{step:?}");
+        // the retry writes the mark that was meant (a rename may already have happened), never the older one
+        f.retry(); assert!(f.failed().is_none(), "{step:?}"); assert_eq!(f.hwm(), Some(T0 + 60_000), "{step:?}");
+        drop(f); assert_eq!(open(&d).hwm(), Some(T0 + 60_000), "{step:?}");
     }
 }
 
@@ -299,4 +300,164 @@ fn a_put_whose_sync_failed_answers_false_and_the_trace_stops_at_the_sync() {
     f.inject(Step::AppendSync, 0);
     assert!(!f.put(2, T0 + REV_LIFE, T0 + 1));
     assert_eq!(f.trace(), &[Step::AppendWrite, Step::AppendSync]);
+}
+
+// ---- codex round 1 on this PR ------------------------------------------------------------------------------------------------------
+
+#[test]
+fn a_first_clock_mark_that_cannot_be_written_keeps_the_relay_closed_and_nothing_panics() {
+    // HIGH: begin() went NORMAL with no mark on the disk; the next tick unwrapped the missing mark.
+    let d = Dir::new();
+    let mut disk = open(&d);
+    disk.inject(Step::HwmWrite, 0);
+    let mut c = RevClock::start(disk, 0, T0, true);
+    assert!(!c.push && c.reject_new, "closed while the first mark is not durable");
+    assert_eq!(c.revoke(1000, 1), None);
+    assert!(!c.deliver(1000, 2, T0 + 3600 * SEC), "nothing is delivered without a durable mark");
+    c.tick(60 * SEC, T0 + 60 * SEC, true); // must not panic
+    c.tick(120 * SEC, T0 + 120 * SEC, true);
+    c.tick(180 * SEC, T0 + 180 * SEC, true);
+    assert!(c.hwm().is_some(), "the retry wrote the mark");
+    assert!(c.admission_open());
+    let u = c.revoke(190 * SEC, 1).expect("after the disk came back");
+    assert!(!c.deliver(190 * SEC, 1, u + 1));
+}
+
+#[test]
+fn a_time_whose_year_has_not_four_digits_is_refused_not_written_under_a_name_that_cannot_be_read_back() {
+    // HIGH: `revoke-100000101.bin` was ignored after a restart, reviving the key.
+    use relay_clock::file_disk::day_name_checked;
+    let d = Dir::new(); let mut f = open(&d);
+    assert_eq!(day_name_checked(253_402_300_799_999).as_deref(), Some("99991231"));
+    assert_eq!(day_name_checked(253_402_300_800_000), None); // 10000-01-01
+    assert_eq!(day_name_checked(-62_135_596_800_000).as_deref(), Some("00010101"));
+    assert_eq!(day_name_checked(-62_135_596_800_001), None); // year 0
+    f.set_hwm(T0);
+    assert!(!f.put(5, 1, 253_402_300_800_000), "refused");
+    assert!(f.failed().is_none(), "a time that cannot be named is a refusal, not a failed disk");
+    assert!(f.put(6, 1, 253_402_300_799_999));
+    drop(f);
+    assert_eq!(open(&d).get(6), Some(1), "what was written reads back");
+    assert!(files(&d).iter().all(|n| n.len() == "revoke-YYYYMMDD.bin".len()));
+}
+
+#[test]
+fn the_clock_does_not_panic_or_run_backwards_near_the_ends_of_the_time_range() {
+    // HIGH: unchecked i64 arithmetic in safe_now, the margins and the deadlines.
+    use relay_clock::MemDisk;
+    let big = i64::MAX - REV_LIFE;
+    for (wall0, mono0) in [(big, 0), (i64::MAX, 0), (i64::MAX - 10, i64::MAX - 5), (i64::MIN + 10, 0), (0, i64::MIN + 10)] {
+        let mut c = RevClock::start(MemDisk::default(), mono0, wall0, true);
+        let mut last = c.safe_now(mono0);
+        for (i, step) in [1i64, 60 * SEC, REV_LIFE + 1, REV_LIFE, i64::MAX / 2].iter().enumerate() {
+            let t = mono0.saturating_add(step.saturating_mul(i as i64 + 1));
+            let wall = wall0.saturating_add(*step);
+            c.tick(t, wall, true);
+            let sn = c.safe_now(t);
+            assert!(sn >= last, "safe_now went down ({wall0}, {mono0}, step {step})");
+            last = sn;
+            let _ = c.revoke(t, i as u128);
+            let _ = c.deliver(t, 99, i64::MAX);
+        }
+    }
+}
+
+#[test]
+fn the_restart_rules_and_the_wall_comparison_do_not_overflow_at_the_ends_of_the_range() {
+    use relay_clock::MemDisk;
+    // a stored mark at the far low end: `hwm - MARGIN` and `hwm + RESTART_GAP` are computed at start
+    for hwm in [i64::MIN, i64::MIN + 10, i64::MAX - 10, i64::MAX] {
+        for wall in [i64::MIN, 0, i64::MAX] {
+            let mut c = RevClock::start(MemDisk { hwm: Some(hwm), recs: Default::default() }, 0, wall, true);
+            for k in 1..=3i64 { c.tick(k * 60 * SEC, wall.saturating_add(k * 60 * SEC), true); }
+        }
+    }
+    // a wall clock at the far high end against a safe_now at the far low end: `wall - safe_now`
+    let mut c = RevClock::start(MemDisk::default(), 0, i64::MIN + 10, true);
+    c.tick(60 * SEC, i64::MAX, true);
+    c.tick(120 * SEC, i64::MAX, true);
+}
+
+#[test]
+fn a_store_directory_that_others_can_change_or_that_is_not_ours_is_refused_and_a_linked_day_file_too() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Dir::new();
+    std::fs::create_dir_all(&d.0).unwrap();
+    std::fs::set_permissions(&d.0, std::fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(matches!(FileDisk::open(&d.0, 80_000_000), Err(OpenError::UnsafeDir(_))), "world-writable");
+    std::fs::set_permissions(&d.0, std::fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(matches!(FileDisk::open(&d.0, 80_000_000), Err(OpenError::UnsafeDir(_))), "group-writable");
+    std::fs::set_permissions(&d.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+    { let mut f = FileDisk::open(&d.0, 80_000_000).unwrap(); f.set_hwm(T0); }
+    // a day file that is a link
+    std::fs::write(d.0.join("elsewhere"), b"x").unwrap();
+    std::os::unix::fs::symlink(d.0.join("elsewhere"), d.0.join("revoke-20270101.bin")).unwrap();
+    assert!(matches!(FileDisk::open(&d.0, 80_000_000), Err(OpenError::NotRegular(_))));
+}
+
+#[test]
+fn a_failure_inside_a_tick_is_retried_thirty_seconds_later_not_a_whole_tick_later() {
+    // MEDIUM: the retry clock started at the start of the next tick, up to 120 s after the failure.
+    let d = Dir::new();
+    let mut c = RevClock::start(open(&d), 0, T0, true);
+    c.tick(60 * SEC, T0 + 60 * SEC, true);
+    c.disk_mut().inject(Step::HwmWrite, 0);
+    c.tick(120 * SEC, T0 + 120 * SEC, true); // the mark write fails inside this tick
+    assert!(c.disk.failed().is_some());
+    c.retry_if_due(149 * SEC); assert!(c.disk.failed().is_some(), "not yet: 30 s after the failure at 120 s");
+    c.retry_if_due(150 * SEC); assert!(c.disk.failed().is_none(), "retried at 150 s");
+}
+
+#[test]
+fn a_new_day_file_whose_directory_sync_failed_still_counts_its_header_against_the_cap() {
+    // MEDIUM: two records were accepted after the retry although the file then held 72 bytes of a 64-byte cap.
+    let d = Dir::new();
+    let mut f = FileDisk::open(&d.0, 64).unwrap(); f.set_hwm(T0);
+    f.inject(Step::DirSync, 0);
+    assert!(!f.put(1, T0 + REV_LIFE, T0));
+    assert_eq!(f.total_bytes(), HEADER.len() as u64);
+    f.retry(); assert!(f.failed().is_none());
+    assert!(f.put(1, T0 + REV_LIFE, T0));
+    assert!(!f.put(2, T0 + REV_LIFE, T0), "8 + 2 * 32 = 72 > 64: the second record does not fit");
+    assert!(f.failed().is_none(), "full is a refusal, not a failure");
+}
+
+#[test]
+fn the_table_limit_refuses_a_new_key_keeps_the_old_ones_and_a_store_over_the_limit_does_not_start() {
+    // MEDIUM: no bound on the number of entries held in memory.
+    let d = Dir::new();
+    let mut f = FileDisk::open_with_limits(&d.0, 80_000_000, 3).unwrap(); f.set_hwm(T0);
+    for k in 1..=3u128 { assert!(f.put(k, T0 + REV_LIFE, T0)); }
+    assert!(!f.put(4, T0 + REV_LIFE, T0), "a fourth distinct key is refused");
+    assert!(f.failed().is_none());
+    assert!(f.put(2, T0 + REV_LIFE + 5, T0), "a key that is already in the table can be written again");
+    assert_eq!(f.get(1), Some(T0 + REV_LIFE));
+    drop(f);
+    assert!(matches!(FileDisk::open_with_limits(&d.0, 80_000_000, 2), Err(OpenError::TooManyEntries(3))));
+    assert!(FileDisk::open_with_limits(&d.0, 80_000_000, 3).is_ok());
+}
+
+#[test]
+fn a_full_store_drops_what_has_expired_before_it_refuses_a_new_revocation() {
+    // MEDIUM: a full store answered 503 until the next tick although a whole file was already removable.
+    let d = Dir::new();
+    let mut c = RevClock::start(FileDisk::open(&d.0, 8 + 2 * 32).unwrap(), 0, T0, true);
+    assert!(c.revoke(1000, 1).is_some() && c.revoke(2000, 2).is_some());
+    assert_eq!(c.revoke(3000, 3), None, "full while the first two are live");
+    let late = REV_LIFE + MARGIN + 10 * SEC; // everything written at t ~ 0 has expired and its grace is over
+    assert!(c.revoke(late, 3).is_some(), "the expired records are dropped first, then the new one fits");
+    assert_eq!(c.disk.get(1), None);
+}
+
+#[test]
+fn a_clock_mark_whose_rename_went_through_but_whose_directory_sync_failed_is_not_rewritten_lower_by_the_retry() {
+    // MEDIUM: the retry wrote the older in-memory mark over the newer file.
+    let d = Dir::new(); let mut f = open(&d);
+    f.set_hwm(T0);
+    f.inject(Step::DirSync, 0);
+    f.set_hwm(T0 + 120_000);
+    assert!(f.failed().is_some());
+    f.retry(); assert!(f.failed().is_none());
+    drop(f);
+    assert_eq!(open(&d).hwm(), Some(T0 + 120_000));
 }

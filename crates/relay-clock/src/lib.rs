@@ -72,6 +72,7 @@ pub struct RevClock<D: Durable> {
     settle_end: i64,
     next_retry: i64,
     retry_pending: bool,
+    last_susp: bool, // the wall clock was suspect at the last tick
 }
 
 impl<D: Durable> RevClock<D> {
@@ -79,12 +80,12 @@ impl<D: Durable> RevClock<D> {
     pub fn start(disk: D, t: i64, wall: i64, synced: bool) -> Self {
         let mem: HashMap<Key, i64> = disk.records().into_iter().collect();
         let anchor = (disk.hwm().unwrap_or(wall), t);
-        let mut s = RevClock { disk, mem, state: State::WaitSync, push: false, reject_new: true, anchor, settle_end: 0, next_retry: 0, retry_pending: false };
+        let mut s = RevClock { disk, mem, state: State::WaitSync, push: false, reject_new: true, anchor, settle_end: 0, next_retry: 0, retry_pending: false, last_susp: false };
         if synced { s.begin(t, wall); }
         s
     }
     /// `safe_now` (I4: never moves down; only a restart re-anchors).
-    pub fn safe_now(&self, t: i64) -> i64 { self.anchor.0 + (t - self.anchor.1) }
+    pub fn safe_now(&self, t: i64) -> i64 { self.anchor.0.saturating_add(t.saturating_sub(self.anchor.1)) }
     /// New A2 / host registration / C9 / INCOMING are admitted only once a synced `safe_now` exists (never the wall clock).
     pub fn admission_open(&self) -> bool { self.state != State::WaitSync }
     pub fn hwm(&self) -> Option<i64> { self.disk.hwm() }
@@ -93,58 +94,74 @@ impl<D: Durable> RevClock<D> {
     fn begin(&mut self, t: i64, wall: i64) {
         let Some(hwm) = self.disk.hwm() else {
             self.disk.set_hwm(wall);
+            // the first clock mark must be on the disk before anything is admitted: if the write failed stay closed (WAITSYNC) and
+            // let the next tick try again once the disk is back
+            if self.disk.hwm().is_none() { self.note_failure(t); return; }
             self.anchor = (wall, t); self.state = State::Normal; self.push = true; self.reject_new = false;
             return;
         };
-        if wall < hwm - MARGIN {
+        if wall < hwm.saturating_sub(MARGIN) {
             let keep = hwm.max(self.safe_now(t)); // I4: re-anchoring never lowers safe_now
             self.state = State::Back; self.push = false; self.reject_new = true; self.anchor = (keep, t);
             return;
         }
         self.anchor = (wall.max(hwm).max(self.safe_now(t)), t); // I4
         self.state = State::Settling; self.push = true; self.reject_new = false;
-        self.settle_end = t + if wall > hwm + RESTART_GAP { SETTLE_LONG } else { SETTLE_SHORT };
+        self.settle_end = t.saturating_add(if wall > hwm.saturating_add(RESTART_GAP) { SETTLE_LONG } else { SETTLE_SHORT });
     }
 
-    /// 60-second tick.
+    /// 60-second tick. A failure that happens inside the tick starts its 30-second retry clock at the end of the tick.
     pub fn tick(&mut self, t: i64, wall: i64, synced: bool) {
-        // a failed disk (spec §5, fail closed): push and new revocations stay off; every 30 s one new attempt
+        self.retry_if_due(t);
+        self.tick_body(t, wall, synced);
+        self.note_failure(t);
+    }
+
+    /// A failed disk (spec §5, fail closed): push and new revocations stay off; one new attempt every 30 s. The caller may call this
+    /// more often than the 60-second tick so that the attempt is not delayed up to a whole tick.
+    pub fn retry_if_due(&mut self, t: i64) {
         self.note_failure(t);
         if self.retry_pending && t >= self.next_retry {
             self.disk.retry();
-            if self.disk.failed().is_some() { self.next_retry = t + 30 * SEC; } else { self.retry_pending = false; }
+            if self.disk.failed().is_some() { self.next_retry = t.saturating_add(30 * SEC); } else { self.retry_pending = false; }
         }
+    }
+
+    fn tick_body(&mut self, t: i64, wall: i64, synced: bool) {
         match self.state {
             State::WaitSync => { if synced { self.begin(t, wall); } return; }
-            State::Back => { if wall >= self.disk.hwm().unwrap() - MARGIN { self.begin(t, wall); } return; }
+            State::Back => { if self.disk.hwm().is_some_and(|h| wall >= h.saturating_sub(MARGIN)) { self.begin(t, wall); } return; }
             _ => {}
         }
-        let mut sn = self.safe_now(t);
-        let susp = (wall - sn).abs() > MARGIN;
+        let sn = self.safe_now(t);
+        let susp = wall.saturating_sub(sn).saturating_abs() > MARGIN;
+        self.last_susp = susp;
         if self.state == State::Settling {
             if susp {
                 // continuous agreement restarts; the anchor is NOT re-set (I4)
-                self.settle_end = t + if self.settle_end - t > HOUR { SETTLE_LONG } else { SETTLE_SHORT };
+                self.settle_end = t.saturating_add(if self.settle_end.saturating_sub(t) > HOUR { SETTLE_LONG } else { SETTLE_SHORT });
             } else if t >= self.settle_end {
                 self.state = State::Normal;
             }
             return;
         }
+        let Some(h) = self.disk.hwm() else { return }; // cannot happen once NORMAL (the mark is written before it); never panic on it
         if susp {
             // R11-M1: the wall is suspect, so nothing else moves, but the relay's own safe_now high-water is made
             // durable (a restart must not fall back to an older hwm and resurrect an earlier, lower safe_now).
-            let h = self.disk.hwm().unwrap();
             self.disk.set_hwm(h.max(sn));
             return;
         }
-        sn = self.safe_now(t);
-        let h = self.disk.hwm().unwrap();
         self.disk.set_hwm(h.max(sn)); // I3: only from a non-suspect safe_now, only in NORMAL
+        self.expire_and_collect(sn);
+    }
+
+    /// Removes the records whose grace end has passed and lets the disk delete wholly past files. I2: `hwm >= safe_now` is durable first.
+    fn expire_and_collect(&mut self, sn: i64) {
         // a grace end that does not fit i64 is never reached: the record is kept, not wrapped
         let expired: Vec<Key> = self.mem.iter().filter(|(_, u)| u.checked_add(MARGIN).is_some_and(|end| end <= sn)).map(|(k, _)| *k).collect();
         for k in expired {
-            // I2: hwm >= safe_now is durable BEFORE the record disappears
-            let h = self.disk.hwm().unwrap();
+            let Some(h) = self.disk.hwm() else { return };
             self.disk.set_hwm(h.max(sn));
             if self.disk.failed().is_some() { return; } // I2: a record goes only when hwm >= safe_now is durable (a failed write is not)
             self.disk.remove(k);
@@ -153,9 +170,18 @@ impl<D: Durable> RevClock<D> {
         if self.disk.hwm().is_some_and(|h| h >= sn) { self.disk.collect(sn); }
     }
 
+    /// The store is full: remove what has expired before refusing a new revocation (only when the wall clock is trusted, as in a tick).
+    fn prune(&mut self, t: i64) {
+        if self.state != State::Normal || self.last_susp || self.disk.failed().is_some() { return; }
+        let sn = self.safe_now(t);
+        let Some(h) = self.disk.hwm() else { return };
+        self.disk.set_hwm(h.max(sn));
+        self.expire_and_collect(sn);
+    }
+
     /// The first time a failed disk is seen the 30-second retry clock starts.
     fn note_failure(&mut self, t: i64) {
-        if self.disk.failed().is_some() && !self.retry_pending { self.retry_pending = true; self.next_retry = t + 30 * SEC; }
+        if self.disk.failed().is_some() && !self.retry_pending { self.retry_pending = true; self.next_retry = t.saturating_add(30 * SEC); }
     }
 
     #[doc(hidden)]
@@ -169,7 +195,10 @@ impl<D: Durable> RevClock<D> {
         // (a replay cannot grow the file) and the expiry is not extended.
         if let Some(old) = self.disk.get(key) { if old > sn { return Some(old); } }
         let Some(u) = sn.checked_add(REV_LIFE) else { return None }; // an expiry that does not fit is refused, never wrapped
-        if !self.disk.put(key, u, sn) { self.note_failure(t); return None; } // durable before the caller answers 204; a failed or full disk refuses
+        // durable before the caller answers 204; a failed or full disk refuses (a full one first drops what has expired)
+        let mut stored = self.disk.put(key, u, sn);
+        if !stored && self.disk.failed().is_none() { self.prune(t); stored = self.disk.put(key, u, sn); }
+        if !stored { self.note_failure(t); return None; }
         self.mem.insert(key, u);
         Some(u)
     }
@@ -179,6 +208,7 @@ impl<D: Durable> RevClock<D> {
         if !self.push || self.disk.failed().is_some() { return false; }
         let sn = self.safe_now(t);
         if let Some(u) = self.mem.get(&key) { if *u > sn { return false; } }
-        exp > sn.max(self.disk.hwm().unwrap())
+        let Some(h) = self.disk.hwm() else { return false }; // no durable mark: nothing is delivered
+        exp > sn.max(h)
     }
 }
