@@ -215,13 +215,27 @@ pub fn solve_reg_pow(nonce: &[u8; 32], pub_h: &[u8; 65], bits: u8) -> u64 {
 /// pow hash -> signature (low-s). `socket_pow_bits` is what C1 told this socket; `required_bits` is "now".
 pub fn verify_c2(b: &[u8], aud: &[u8; 32], nonce: &[u8; 32], relay_ms: u64, c1_ver: u8,
                  socket_pow_bits: u8, required_bits: u8) -> Result<[u8; 65], Reject> {
+    precheck_c2(b, nonce, c1_ver, socket_pow_bits, required_bits)?.verify_signature(aud, nonce, relay_ms)
+}
+
+/// A C2 that passed every check except the signature (length, version, point, pow bits, pow hash). The signature check
+/// is the expensive step; a server runs it on a bounded pool and only for a C2 that got this far.
+#[derive(Clone, Debug)]
+pub struct C2Checked { pub_h: [u8; 65], sig: [u8; 64] }
+impl C2Checked {
+    pub fn verify_signature(&self, aud: &[u8; 32], nonce: &[u8; 32], relay_ms: u64) -> Result<[u8; 65], Reject> {
+        verify_low_s(&self.pub_h, &reg_sign_input(aud, nonce, &self.pub_h, relay_ms), &self.sig)?;
+        Ok(self.pub_h)
+    }
+}
+/// Spec order up to (not including) the signature: length -> ver -> point -> socket pow_bits >= required -> pow hash.
+pub fn precheck_c2(b: &[u8], nonce: &[u8; 32], c1_ver: u8, socket_pow_bits: u8, required_bits: u8) -> Result<C2Checked, Reject> {
     let m = parse_c2(b)?;
     if m.ver != c1_ver { return Err(Reject::BadMessage); }
     VerifyingKey::from_sec1_bytes(&m.pub_h).map_err(|_| Reject::RefusedAuth)?;
     if socket_pow_bits < required_bits { return Err(Reject::PowInvalid); }
     if leading_zero_bits(&reg_pow_hash(nonce, &m.pub_h, m.pow_nonce)) < socket_pow_bits as u32 { return Err(Reject::PowInvalid); }
-    verify_low_s(&m.pub_h, &reg_sign_input(aud, nonce, &m.pub_h, relay_ms), &m.sig)?;
-    Ok(m.pub_h)
+    Ok(C2Checked { pub_h: m.pub_h, sig: m.sig })
 }
 pub fn first_msg_len_ok(n: usize) -> bool { FIRST_MSG_LENS.contains(&n) }
 

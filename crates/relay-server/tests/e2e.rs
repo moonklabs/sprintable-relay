@@ -490,8 +490,9 @@ async fn revocation_is_not_held_up_by_a_peer_that_stopped_reading() {
 
 #[tokio::test]
 async fn when_no_verification_slot_is_free_the_request_is_refused_not_queued() {
-    let (r, addr) = start(|c| c.verify_pool = 0).await;
+    let (r, addr) = start(|c| c.verify_pool = 1).await;
     let mut host = register(addr, "h1").await;
+    let _all_permits = r.verify.clone().try_acquire_owned().expect("the only permit is free after registering"); // the pool is now full
     let mut app = app_connect(addr, &host, "a1").await;
     let t = closes_normal_within(&mut app.ws, Duration::from_secs(3)).await.expect("closes with code 1000 and no reason");
     assert!(t >= Duration::from_millis(180) && t < Duration::from_millis(600), "same floor as every other refusal: {t:?}");
@@ -841,4 +842,117 @@ async fn an_open_control_connection_that_goes_silent_ends_and_one_that_keeps_pin
     let at = a_closed_at.expect("the silent control connection was never ended");
     assert!(at >= Duration::from_millis(700) && at < Duration::from_millis(2000), "ended after about the liveness time: {at:?}");
     assert_eq!(r.host_count(), 1, "only the silent host's registration went");
+}
+
+/// Sends C1's pow challenge answer by hand so a test can choose the pow nonce and the signature.
+async fn c2_attempt(addr: SocketAddr, tag: &str, pow_ok: bool, sig_ok: bool) -> (Cli, Vec<u8>) {
+    let sk = key(tag);
+    let mut ws = connect(addr, "/r/v1/host").await.unwrap();
+    let c1 = next_bin(&mut ws).await.unwrap();
+    let nonce: [u8; 32] = c1[2..34].try_into().unwrap();
+    let relay_ms = u64::from_be_bytes(c1[34..42].try_into().unwrap());
+    let bits = c1[42];
+    let pub_h = p::pub_raw(&sk);
+    let aud = p::aud_hash(AUTH);
+    let mut sig = p::sign_low_s(&sk, &p::reg_sign_input(&aud, &nonce, &pub_h, relay_ms));
+    if !sig_ok { sig[5] ^= 0x40; }
+    let mut pow = p::solve_reg_pow(&nonce, &pub_h, bits);
+    if !pow_ok { while p::leading_zero_bits(&p::reg_pow_hash(&nonce, &pub_h, pow)) >= bits as u32 { pow += 1; } }
+    ws.send(Message::binary(p::c2(&pub_h, &sig, pow))).await.unwrap();
+    (ws, c1)
+}
+
+#[tokio::test]
+async fn a_c2_that_fails_its_pow_never_reaches_the_signature_pool() {
+    // a pool of zero would refuse silently; a wrong pow must still get its C7 reason 2, which proves the pow is checked first
+    let (r, addr) = start(|c| { c.pow_bits = 12; c.verify_pool = 0; }).await;
+    let (mut ws, _) = c2_attempt(addr, "h1", false, true).await;
+    let c7 = next_bin(&mut ws).await.expect("C7");
+    assert_eq!((c7[0], c7[1]), (7, 2), "pow mismatch is told to the sender");
+    assert_eq!(r.metrics.c2_signature_checks.load(std::sync::atomic::Ordering::Relaxed), 0, "no signature work for a failed pow");
+    assert_eq!(r.metrics.verify_pool_refused.load(std::sync::atomic::Ordering::Relaxed), 0, "and it never asked for a pool slot");
+}
+
+#[tokio::test]
+async fn a_c2_is_refused_silently_when_the_pool_is_full_and_nothing_registers() {
+    let (r, addr) = start(|c| { c.pow_bits = 4; c.verify_pool = 0; }).await;
+    let (mut ws, _) = c2_attempt(addr, "h1", true, true).await;
+    let t = closes_normal_within(&mut ws, Duration::from_secs(3)).await.expect("closes with 1000 and no reason, no C7");
+    assert!(t < Duration::from_millis(500), "closed at once like a bad signature, not left to the 800 ms C2 timer: {t:?}");
+    assert_eq!(r.metrics.verify_pool_refused.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(r.metrics.c2_signature_checks.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(r.host_count(), 0, "nothing was registered");
+}
+
+#[tokio::test]
+async fn c2_signatures_are_checked_on_the_pool_and_give_the_permit_back() {
+    let (r, addr) = start(|c| { c.pow_bits = 4; c.verify_pool = 1; }).await;
+    let mut kept = Vec::new(); // the control sockets stay open, so the hosts stay registered
+    for tag in ["h1", "h2", "h3"] {
+        let (mut ws, _) = c2_attempt(addr, tag, true, true).await;
+        let c3 = next_bin(&mut ws).await.expect("C3"); assert_eq!(c3[0], 3, "{tag} registered");
+        kept.push(ws);
+    }
+    assert_eq!(r.metrics.c2_signature_checks.load(std::sync::atomic::Ordering::Relaxed), 3);
+    assert_eq!(r.host_count(), 3);
+    // a wrong signature is silent and also returns the permit
+    let (mut ws, _) = c2_attempt(addr, "h4", true, false).await;
+    assert!(closes_normal_within(&mut ws, Duration::from_secs(3)).await.is_some());
+    let (mut ws, _) = c2_attempt(addr, "h5", true, true).await;
+    assert_eq!(next_bin(&mut ws).await.expect("C3")[0], 3, "the permit came back after the bad signature");
+}
+
+async fn wait_permits_back(r: &Arc<Relay>, n: usize) {
+    let end = tokio::time::Instant::now() + Duration::from_secs(10);
+    while r.verify.available_permits() != n { assert!(tokio::time::Instant::now() < end, "the verification permits did not come back"); tokio::time::sleep(Duration::from_millis(20)).await; }
+}
+
+#[tokio::test]
+async fn host_capacity_is_checked_again_under_the_table_lock_after_the_signature() {
+    // two C2s both pass the cheap checks while the table is empty, both signatures are out at once; only one may register
+    let gate = Arc::new(std::sync::Mutex::new(()));
+    let g2 = gate.clone();
+    let (r, addr) = start(move |c| { c.pow_bits = 4; c.verify_pool = 4; c.max_hosts = 1; c.c2_wait = Duration::from_secs(20); c.c2_verify_gate = Some(g2); }).await;
+    let held = gate.lock().unwrap();
+    let (mut a, _) = c2_attempt(addr, "h1", true, true).await;
+    let (mut b, _) = c2_attempt(addr, "h2", true, true).await;
+    let end = tokio::time::Instant::now() + Duration::from_secs(10);
+    while r.verify.available_permits() != 2 { assert!(tokio::time::Instant::now() < end, "both signature checks should be out"); tokio::time::sleep(Duration::from_millis(10)).await; }
+    drop(held);
+    let ma = next_bin(&mut a).await.expect("first answer"); let mb = next_bin(&mut b).await.expect("second answer");
+    let kinds = { let mut k = [ma[0], mb[0]]; k.sort(); k };
+    assert_eq!(kinds, [3, 7], "one C3 and one C7: {:?} {:?}", ma, mb);
+    assert_eq!(r.host_count(), 1, "capacity held although both started with an empty table");
+}
+
+#[tokio::test]
+async fn a_c2_whose_signature_is_still_out_at_the_deadline_is_closed_and_its_result_dropped() {
+    let gate = Arc::new(std::sync::Mutex::new(()));
+    let g2 = gate.clone();
+    let (r, addr) = start(move |c| { c.pow_bits = 4; c.verify_pool = 1; c.c2_wait = Duration::from_millis(300); c.c2_verify_gate = Some(g2); }).await;
+    let held = gate.lock().unwrap();
+    let (mut ws, _) = c2_attempt(addr, "h1", true, true).await;
+    assert!(closes_normal_within(&mut ws, Duration::from_secs(5)).await.is_some(), "closed at the C2 deadline although the signature is still out");
+    assert_eq!(r.verify.available_permits(), 0, "the running check still owns its permit");
+    drop(held);
+    wait_permits_back(&r, 1).await;
+    assert_eq!(r.host_count(), 0, "the late result registered nothing");
+}
+
+#[tokio::test]
+async fn a_frame_sent_while_the_signature_is_out_is_not_lost_and_ends_the_socket_once_the_check_is_done() {
+    // the connection is waited on without being read while the check is out: the junk frame stays in the socket and is judged once C3 has gone out
+    let gate = Arc::new(std::sync::Mutex::new(()));
+    let g2 = gate.clone();
+    let (r, addr) = start(move |c| { c.pow_bits = 4; c.verify_pool = 1; c.c2_wait = Duration::from_secs(60); c.c2_verify_gate = Some(g2); }).await;
+    let held = gate.lock().unwrap();
+    let (mut ws, _) = c2_attempt(addr, "h1", true, true).await;
+    ws.send(Message::binary(vec![1u8, 2, 3])).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(r.host_count(), 0, "nothing registers while the check is out");
+    drop(held);
+    assert!(closes_normal_within(&mut ws, Duration::from_secs(5)).await.is_some(), "the junk frame ends the socket once the check is done");
+    wait_permits_back(&r, 1).await;
+    let end = tokio::time::Instant::now() + Duration::from_secs(5);
+    while r.host_count() != 0 { assert!(tokio::time::Instant::now() < end, "the registration must go with the socket"); tokio::time::sleep(Duration::from_millis(20)).await; }
 }

@@ -1,6 +1,6 @@
 use crate::conn::{Conn, Next};
 use crate::http::{self, Head};
-use relay_core::control::{Admit, CloseKind, ControlSession, Ctx, Event, Policy};
+use relay_core::control::{Admit, C2Pre, CloseKind, ControlSession, Ctx, Event, Policy};
 use relay_core::host::{AdmitReq, HostEntry, Refuse};
 use relay_core::preauth::{Kind as PreKind, Limits as PreLimits, Preauth, Ticket};
 use relay_core::ptoken::ip_prefix;
@@ -55,6 +55,9 @@ pub struct Config {
     pub pipe_burst_bytes: u64,
     /// concurrent signature verifications (spec §2 `VERIFY_POOL`); when none is free the request is refused
     pub verify_pool: usize,
+    /// test hook: a C2 signature check does not end (and keeps its permit) while this lock is held by the test
+    #[doc(hidden)]
+    pub c2_verify_gate: Option<Arc<Mutex<()>>>,
 }
 impl Config {
     pub fn new(aud: [u8; 32]) -> Config {
@@ -62,7 +65,7 @@ impl Config {
             head_wait: Duration::from_secs(5), c2_wait: Duration::from_secs(5), c8_wait: Duration::from_secs(5), a2_wait: Duration::from_secs(3),
             claim_wait: Duration::from_secs(5), refusal_delay: Duration::from_millis(300), half_open: Duration::from_secs(15),
             idle: Duration::from_secs(60), control_liveness: Duration::from_secs(3600), max_pipe_life: Duration::from_secs(24 * 3600), preauth: PreLimits::default(), upgrades_per_min: 60, upgrade_table_keys: 200_000, tick: Duration::from_secs(1), pipe_rate_bytes_per_s: 2 * 1024 * 1024, pipe_burst_bytes: 8 * 1024 * 1024,
-            verify_pool: std::thread::available_parallelism().map_or(2, |n| n.get()) }
+            verify_pool: std::thread::available_parallelism().map_or(2, |n| n.get()), c2_verify_gate: None }
     }
 }
 
@@ -85,6 +88,8 @@ pub struct Metrics {
     pub control_open: AtomicU64, pub pipes_established: AtomicU64, pub a2_refused: AtomicU64, pub a2_admitted: AtomicU64,
     pub claims_failed: AtomicU64, pub pipes_open: AtomicU64, pub preauth_refused: AtomicU64, pub verify_pool_refused: AtomicU64, pub upgrades_refused: AtomicU64, pub pipes_throttled: AtomicU64,
     pub housekeeping_passes: AtomicU64,
+    /// C2 signature checks that ran on the pool (a C2 that fails its pow never counts)
+    pub c2_signature_checks: AtomicU64,
 }
 
 pub struct Relay {
@@ -256,25 +261,70 @@ impl Relay {
             let now = self.now_ms();
             let count = self.host_count();
             let max_hosts = self.cfg.max_hosts;
-            let step = {
-                let mut admit = move |_: &[u8; 32]| if count >= max_hosts { Admit::Full { retry_after_s: 60 } } else { Admit::Ok };
-                let mut ctx = Ctx { now_ms: now, required_pow_bits: self.cfg.pow_bits, admit: &mut admit };
-                if let Some(s) = local.as_mut() { s.on_binary(&bytes, &mut ctx) }
-                else { let h = shared.as_ref().unwrap(); h.lock().unwrap().control.on_binary(&bytes, &mut ctx) }
+            let mut replaced: Option<Arc<Mutex<HostInner>>> = None;
+            let step = match local.as_mut() {
+                // C2: the cheap checks (incl. the pow) first, the signature only on the bounded pool, and only when a slot is free
+                Some(s) if s.phase() == relay_core::control::Phase::AwaitC2 => {
+                    let pre = {
+                        let mut admit = move |_: &[u8; 32]| if count >= max_hosts { Admit::Full { retry_after_s: 60 } } else { Admit::Ok };
+                        let mut ctx = Ctx { now_ms: now, required_pow_bits: self.cfg.pow_bits, admit: &mut admit };
+                        s.begin_c2(&bytes, &mut ctx)
+                    };
+                    match pre {
+                        C2Pre::Done(step) => step,
+                        C2Pre::Verify(job) => match self.verify.clone().try_acquire_owned() {
+                            Err(_) => { self.metrics.verify_pool_refused.fetch_add(1, Ordering::Relaxed); s.c2_pool_full() }
+                            Ok(permit) => {
+                                let me = self.clone();
+                                let mut work = tokio::task::spawn_blocking(move || {
+                                    me.metrics.c2_signature_checks.fetch_add(1, Ordering::Relaxed);
+                                    let r = job.run();
+                                    if let Some(g) = &me.cfg.c2_verify_gate { drop(g.lock().unwrap()); } // test hook: the check ends only when the gate is free
+                                    drop(permit); r });
+                                // while the signature is out the connection is waited on under the C2 step deadline and the close signal; a result that
+                                // comes at or after the deadline is dropped (the task still owns its permit, so the slot comes back when it ends)
+                                match conn.wait_for(&mut work).await {
+                                    Next::Other(Ok(r)) => {
+                                        // capacity, the pow step and the insertion happen under the host table lock (no stale count)
+                                        let mut hosts = self.hosts.lock().unwrap();
+                                        let n = hosts.len();
+                                        let mut admit = move |_: &[u8; 32]| if n >= max_hosts { Admit::Full { retry_after_s: 60 } } else { Admit::Ok };
+                                        let mut ctx = Ctx { now_ms: self.now_ms(), required_pow_bits: self.cfg.pow_bits, admit: &mut admit };
+                                        let step = s.finish_c2(r, &mut ctx);
+                                        if let Some(Event::Registered { host_id }) = step.events.first() {
+                                            let session = local.take().unwrap();
+                                            let inner = Arc::new(Mutex::new(HostInner { control: session, entry: HostEntry::new(self.cfg.max_pipes as usize),
+                                                ctl_tx: ctl_tx.take().unwrap(), kill: kill_tx.take().unwrap(), slots: HashMap::new() }));
+                                            replaced = hosts.insert(*host_id, inner.clone());
+                                            *cleanup.host.lock().unwrap() = Some(inner.clone());
+                                            shared = Some(inner);
+                                            guard.release();
+                                        }
+                                        step
+                                    }
+                                    _ => s.c2_pool_full(),
+                                }
+                            }
+                        },
+                    }
+                }
+                Some(s) => {
+                    let mut admit = move |_: &[u8; 32]| if count >= max_hosts { Admit::Full { retry_after_s: 60 } } else { Admit::Ok };
+                    let mut ctx = Ctx { now_ms: now, required_pow_bits: self.cfg.pow_bits, admit: &mut admit };
+                    s.on_binary(&bytes, &mut ctx)
+                }
+                None => {
+                    let mut admit = move |_: &[u8; 32]| if count >= max_hosts { Admit::Full { retry_after_s: 60 } } else { Admit::Ok };
+                    let mut ctx = Ctx { now_ms: now, required_pow_bits: self.cfg.pow_bits, admit: &mut admit };
+                    let h = shared.as_ref().unwrap(); h.lock().unwrap().control.on_binary(&bytes, &mut ctx)
+                }
             };
+            if let Some(old) = replaced { self.shutdown_host(&old); }
             for f in step.send { if !conn.send(Message::binary(f)).await { self.finish_control(&shared); conn.close().await; return; } }
             for ev in step.events {
                 match ev {
-                    Event::Registered { host_id } => {
-                        let session = local.take().unwrap();
-                        let inner = Arc::new(Mutex::new(HostInner { control: session, entry: HostEntry::new(self.cfg.max_pipes as usize),
-                            ctl_tx: ctl_tx.take().unwrap(), kill: kill_tx.take().unwrap(), slots: HashMap::new() }));
-                        let old = self.hosts.lock().unwrap().insert(host_id, inner.clone());
-                        *cleanup.host.lock().unwrap() = Some(inner.clone());
-                        if let Some(old) = old { self.shutdown_host(&old); }
-                        shared = Some(inner);
-                        guard.release();
-                    }
+                    // the host is inserted where C2 finishes, under the table lock (see above)
+                    Event::Registered { .. } => {}
                     Event::Open { .. } => { self.metrics.control_open.fetch_add(1, Ordering::Relaxed); }
                     Event::Revoke { app_key_hash } => if let Some(h) = &shared { let mut g = h.lock().unwrap(); let ids = g.entry.close_for_app_key(&app_key_hash); Self::signal(&mut g, &ids); }
                     Event::Reject { conn_id } => if let Some(h) = &shared { let mut g = h.lock().unwrap(); g.entry.closed(&conn_id); Self::signal(&mut g, &[conn_id]); }

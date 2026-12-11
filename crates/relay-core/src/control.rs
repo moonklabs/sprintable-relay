@@ -23,7 +23,7 @@ pub enum Admit {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Phase { AwaitC2, AwaitC8, AwaitC6, Open, Closed }
+pub enum Phase { AwaitC2, /** C2's signature is being verified elsewhere (a bounded pool); nothing else is accepted */ VerifyingC2, AwaitC8, AwaitC6, Open, Closed }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloseKind {
@@ -62,6 +62,15 @@ pub struct Ctx<'a> {
     /// the pow_bits a registration needs *now* (occupancy step table)
     pub required_pow_bits: u8,
     pub admit: &'a mut dyn FnMut(&[u8; 32]) -> Admit,
+}
+
+/// Result of the first half of C2 handling.
+pub enum C2Pre { Done(Step), Verify(C2Job) }
+
+/// The signature check of one C2, ready to run anywhere (it owns its inputs).
+pub struct C2Job { checked: p::C2Checked, aud: [u8; 32], nonce: [u8; 32], relay_ms: u64 }
+impl C2Job {
+    pub fn run(self) -> Result<[u8; 65], p::Reject> { self.checked.verify_signature(&self.aud, &self.nonce, self.relay_ms) }
 }
 
 pub struct Policy {
@@ -104,19 +113,43 @@ impl ControlSession {
     /// A text frame, an oversize frame, or anything else that is not a binary message of the right size.
     pub fn on_bad_frame(&mut self) -> Step { self.close() }
 
+    /// Synchronous entry point: in `AwaitC2` it verifies the signature on the calling thread. That is for tests and tools;
+    /// a server calls `begin_c2` / `finish_c2` instead, so the signature work runs on its bounded pool.
     pub fn on_binary(&mut self, b: &[u8], ctx: &mut Ctx) -> Step {
         match self.phase {
-            Phase::Closed => Step::silent_close(),
-            Phase::AwaitC2 => self.on_c2(b, ctx),
+            Phase::Closed | Phase::VerifyingC2 => self.close(),
+            Phase::AwaitC2 => match self.begin_c2(b, ctx) {
+                C2Pre::Done(step) => step,
+                C2Pre::Verify(job) => { let r = job.run(); self.finish_c2(r, ctx) }
+            },
             Phase::AwaitC8 => self.on_c8(b, ctx),
             Phase::AwaitC6 => self.on_c6(b, ctx),
             Phase::Open => self.on_open(b, ctx),
         }
     }
 
-    fn on_c2(&mut self, b: &[u8], ctx: &mut Ctx) -> Step {
-        match p::verify_c2(b, &self.aud, &self.nonce, self.relay_ms, p::VER, self.socket_pow_bits, ctx.required_pow_bits) {
+    /// First half of C2 handling: everything except the signature (length, version, point, pow bits, pow hash). A C2
+    /// that fails here is answered at once and never reaches the signature pool. One that passes comes back as a job.
+    pub fn begin_c2(&mut self, b: &[u8], ctx: &mut Ctx) -> C2Pre {
+        if self.phase != Phase::AwaitC2 { return C2Pre::Done(self.close()); }
+        match p::precheck_c2(b, &self.nonce, p::VER, self.socket_pow_bits, ctx.required_pow_bits) {
+            Ok(checked) => { self.phase = Phase::VerifyingC2; C2Pre::Verify(C2Job { checked, aud: self.aud, nonce: self.nonce, relay_ms: self.relay_ms }) }
+            // pow mismatch is told to the sender (already public in C1), before any signature work
+            Err(p::Reject::PowInvalid) => C2Pre::Done(self.refuse(2, 0)),
+            Err(_) => C2Pre::Done(self.close()),
+        }
+    }
+
+    /// The signature pool had no free slot: refused like a bad signature (silent close), so the refusal says nothing.
+    pub fn c2_pool_full(&mut self) -> Step { self.close() }
+
+    /// Second half: the result of `C2Job::run`.
+    pub fn finish_c2(&mut self, r: Result<[u8; 65], p::Reject>, ctx: &mut Ctx) -> Step {
+        if self.phase != Phase::VerifyingC2 { return self.close(); }
+        match r {
             Ok(pub_h) => {
+                // the difficulty is read again at submission (R4-H4): the occupancy step may have risen while the signature was out
+                if self.socket_pow_bits < ctx.required_pow_bits { return self.refuse(2, 0); }
                 let hid = p::host_id(&pub_h);
                 match (ctx.admit)(&hid) {
                     Admit::Ok => {
@@ -131,9 +164,7 @@ impl ControlSession {
                     Admit::IpLimit { retry_after_s } => self.refuse(4, retry_after_s),
                 }
             }
-            // pow mismatch is told to the sender (already public in C1), before any signature work
-            Err(p::Reject::PowInvalid) => self.refuse(2, 0),
-            // everything else (length, ver, point, signature) is silent
+            // a wrong signature is silent
             Err(_) => self.close(),
         }
     }
