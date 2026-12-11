@@ -41,11 +41,16 @@ jobs:
           gzip -n -c "$RUNNER_TEMP/relay-image.tar" > image-out/relay-image-linux-amd64.tar.gz
           [ -s image-out/relay-image-linux-amd64.tar.gz ]
           ( cd image-out && sha256sum relay-image-linux-amd64.tar.gz > relay-image-linux-amd64.tar.gz.sha256 )
+          # the id is read on its own line so a failure stops the step (inside echo "$(...)" it would not), and it must look like an id
+          id="$(docker image inspect sprintable-relay:check --format '{{.Id}}')"
+          case "$id" in sha256:????????????????????????????????????????????????????????????????) ;; *) echo "bad image id: '$id'"; exit 1;; esac
           {
-            echo "image id: $(docker image inspect sprintable-relay:check --format '{{.Id}}')"
+            echo "image id: $id"
             echo "commit: $GITHUB_SHA"
             cat image-out/relay-image-linux-amd64.tar.gz.sha256
-          } | tee image-out/IMAGE | tee -a "$GITHUB_STEP_SUMMARY"
+          } > image-out/IMAGE
+          cat image-out/IMAGE >> "$GITHUB_STEP_SUMMARY"
+          cat image-out/IMAGE
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: relay-image-linux-amd64
