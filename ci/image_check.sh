@@ -6,9 +6,14 @@ set -eu
 TAG="${1:-sprintable-relay:check}"
 NAME="relay-image-check-$$"
 PORT="${IMAGE_CHECK_PORT:-18080}"
-mfile="$(mktemp)"; tdir="$(mktemp -d)"
-cleanup() { docker rm -f "$NAME" "$NAME-tls" >/dev/null 2>&1 || true; rm -f "$mfile"; rm -rf "$tdir"; }
+mfile=""; tdir=""
+cleanup() { docker rm -f "$NAME" "$NAME-tls" >/dev/null 2>&1 || true; [ -z "$mfile" ] || rm -f "$mfile"; [ -z "$tdir" ] || rm -rf "$tdir"; }
+# dash does not run an EXIT trap when a signal ends it: turn INT and TERM into a normal exit so cleanup always runs
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+mfile="$(mktemp)"
+tdir="$(mktemp -d)"
 if [ "${SKIP_BUILD:-0}" = 1 ]; then docker image inspect "$TAG" >/dev/null 2>&1 || docker pull "$TAG"; else docker build -t "$TAG" .; fi
 
 user="$(docker image inspect "$TAG" --format '{{.Config.User}}')"
@@ -39,15 +44,21 @@ grep -qx 'relay_hosts 0' "$mfile" || { echo "FAIL: /metrics has no 'relay_hosts 
 chmod 755 "$tdir"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj /CN=localhost \
   -addext subjectAltName=DNS:localhost -keyout "$tdir/k.pem" -out "$tdir/c.pem" >/dev/null 2>&1
-openssl pkcs8 -topk8 -nocrypt -in "$tdir/k.pem" -out "$tdir/key.pem" && mv "$tdir/c.pem" "$tdir/crt.pem" && rm -f "$tdir/k.pem"
+openssl pkcs8 -topk8 -nocrypt -in "$tdir/k.pem" -out "$tdir/key.pem"
+mv "$tdir/c.pem" "$tdir/crt.pem"
+rm -f "$tdir/k.pem"
 chmod 644 "$tdir"/*.pem
 TLSPORT="${IMAGE_CHECK_TLS_PORT:-18443}"
 docker run -d --name "$NAME-tls" --read-only --cap-drop ALL --security-opt no-new-privileges --memory 128m --pids-limit 256 \
   -p "127.0.0.1:$TLSPORT:8443" -e RELAY_LISTEN=0.0.0.0:8443 -e RELAY_AUTHORITY=wss://localhost:8443 \
   -e RELAY_TLS_CERT=/tls/crt.pem -e RELAY_TLS_KEY=/tls/key.pem -v "$tdir:/tls:ro" "$TAG" >/dev/null
 # `openssl s_client` pins the protocol version exactly (curl builds differ in what they can force); the answer must be the status line 200
-tls_get() { printf 'GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' \
-  | timeout 8 openssl s_client "-$1" -connect "127.0.0.1:$TLSPORT" -servername localhost -quiet 2>/dev/null | head -n 1 | grep -q '^HTTP/1.1 200'; }
+# The status of s_client itself is checked, not only the text: a handshake that dies after the first line must not pass.
+tls_get() {
+  out="$(printf 'GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' \
+    | timeout 8 openssl s_client "-$1" -connect "127.0.0.1:$TLSPORT" -servername localhost -quiet 2>/dev/null)" || return 1
+  printf '%s' "$out" | head -n 1 | grep -q '^HTTP/1.1 200'
+}
 i=0; until tls_get tls1_2; do
   i=$((i + 1)); [ "$i" -lt 30 ] || { echo "FAIL: TLS /ready never answered 200"; docker logs "$NAME-tls" 2>&1 | tail -5; exit 1; }
   sleep 1
