@@ -502,3 +502,25 @@ fn a_file_that_looks_like_a_revocation_file_but_has_a_name_that_cannot_be_read_b
     }
     assert!(FileDisk::open(&d.0, 80_000_000).is_ok());
 }
+
+#[test]
+fn a_failed_retry_waits_another_thirty_seconds_before_the_next_attempt() {
+    // the spec says one new attempt every 30 s, not one per call
+    let d = Dir::new();
+    let mut c = RevClock::start(open(&d), 0, T0, true);
+    c.tick(60 * SEC, T0 + 60 * SEC, true);
+    c.disk_mut().inject(Step::HwmWrite, 0);
+    c.tick(120 * SEC, T0 + 120 * SEC, true); // fails inside the tick; first retry due at 150 s
+    assert!(c.disk.failed().is_some());
+    c.disk_mut().inject(Step::HwmWrite, 0); // the retry at 150 s fails too
+    c.disk_mut().clear_trace();
+    c.retry_if_due(150 * SEC);
+    assert!(c.disk.failed().is_some());
+    assert!(c.disk.trace().contains(&Step::HwmWrite), "the retry at 150 s was attempted");
+    c.disk_mut().clear_trace();
+    for t in [151, 160, 170, 179] { c.retry_if_due(t * SEC); }
+    assert!(c.disk.trace().is_empty(), "no attempt before 180 s, got {:?}", c.disk.trace());
+    c.retry_if_due(180 * SEC);
+    assert!(c.disk.trace().contains(&Step::HwmWrite), "the next attempt at 180 s");
+    assert!(c.disk.failed().is_none());
+}
