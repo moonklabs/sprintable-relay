@@ -122,7 +122,7 @@ async fn full_path_first_message_first_then_both_directions() {
     let c4 = next_bin(&mut host.ws).await.unwrap();
     assert_eq!(&c4[49..81], &app.akh);
     // the app's first message may be sent before the host arrives; the relay keeps exactly that one
-    let m1 = vec![7u8; 125];
+    let m1 = vec![7u8; 141];
     app.ws.send(Message::binary(m1.clone())).await.unwrap();
     let mut data = host_claim(addr, &host, &c4).await;
     assert_eq!(next_bin(&mut data).await.unwrap(), m1, "stored first message arrives first");
@@ -203,6 +203,20 @@ async fn wrong_length_first_message_closes_the_waiting_app() {
     let _c4 = next_bin(&mut host.ws).await.unwrap();
     app.ws.send(Message::binary(vec![0u8; 100])).await.unwrap();
     assert!(closes_within(&mut app.ws, Duration::from_millis(500)).await.is_some());
+}
+
+#[tokio::test]
+async fn the_old_125_byte_first_message_is_refused_and_141_is_the_general_connection_length() {
+    // 125 was M1 while x_id was 16 bytes; M1 is 141 bytes now (x_id 32 bytes)
+    for (len, stays_open) in [(125usize, false), (140, false), (142, false), (141, true)] {
+        let (_r, addr) = start(|_| {}).await;
+        let mut host = register(addr, "h1").await;
+        let mut app = app_connect(addr, &host, "a1").await;
+        let _c4 = next_bin(&mut host.ws).await.unwrap();
+        app.ws.send(Message::binary(vec![7u8; len])).await.unwrap();
+        let closed = closes_within(&mut app.ws, Duration::from_millis(500)).await.is_some();
+        assert_eq!(closed, !stays_open, "first message of {len} bytes");
+    }
 }
 
 #[tokio::test]
@@ -398,11 +412,11 @@ async fn the_stored_first_message_counts_against_the_byte_bucket() {
     let mut host = register(addr, "h1").await;
     let mut app = app_connect(addr, &host, "a1").await;
     let c4 = next_bin(&mut host.ws).await.unwrap();
-    app.ws.send(Message::binary(vec![7u8; 125])).await.unwrap(); // first message, stored until the host arrives
+    app.ws.send(Message::binary(vec![7u8; 141])).await.unwrap(); // first message, stored until the host arrives
     tokio::time::sleep(Duration::from_millis(50)).await;
     let mut data = host_claim(addr, &host, &c4).await;
-    assert_eq!(next_bin(&mut data).await.unwrap().len(), 125);
-    app.ws.send(Message::binary(vec![0u8; 100])).await.unwrap(); // 125 + 100 > 200: the bucket is empty
+    assert_eq!(next_bin(&mut data).await.unwrap().len(), 141);
+    app.ws.send(Message::binary(vec![0u8; 100])).await.unwrap(); // 141 + 100 > 200: the bucket is empty
     assert!(closes_within(&mut data, Duration::from_secs(2)).await.is_some());
     assert_eq!(r.metrics.pipes_throttled.load(std::sync::atomic::Ordering::Relaxed), 1);
     // and a first message larger than the whole burst never gets through
@@ -410,7 +424,7 @@ async fn the_stored_first_message_counts_against_the_byte_bucket() {
     let mut host = register(addr2, "h1").await;
     let mut app = app_connect(addr2, &host, "a1").await;
     let c4 = next_bin(&mut host.ws).await.unwrap();
-    app.ws.send(Message::binary(vec![7u8; 125])).await.unwrap();
+    app.ws.send(Message::binary(vec![7u8; 141])).await.unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     let mut data = host_claim(addr2, &host, &c4).await;
     assert!(closes_within(&mut data, Duration::from_secs(2)).await.is_some());
@@ -466,10 +480,10 @@ async fn revocation_is_not_held_up_by_a_peer_that_stopped_reading() {
     let mut host = register(addr, "h1").await;
     let mut app = app_connect(addr, &host, "a1").await;
     let c4 = next_bin(&mut host.ws).await.unwrap();
-    app.ws.send(Message::binary(vec![7u8; 125])).await.unwrap(); // a valid first message, so what follows is plain pipe traffic
+    app.ws.send(Message::binary(vec![7u8; 141])).await.unwrap(); // a valid first message, so what follows is plain pipe traffic
     tokio::time::sleep(Duration::from_millis(50)).await;
     let mut data = host_claim(addr, &host, &c4).await;
-    assert_eq!(next_bin(&mut data).await.unwrap().len(), 125); // the stored first message arrived: the pipe is running; from here the host reads nothing
+    assert_eq!(next_bin(&mut data).await.unwrap().len(), 141); // the stored first message arrived: the pipe is running; from here the host reads nothing
     // push until the app's own sends stall: the relay is then blocked inside a send towards the silent host
     let chunk = vec![0u8; 60_000];
     let mut stalled = false;
@@ -529,7 +543,7 @@ async fn a_host_claim_is_refused_when_no_verification_slot_is_free() {
     assert_eq!(r.metrics.pipes_established.load(std::sync::atomic::Ordering::Relaxed), 0, "no pipe from a refused claim");
     drop(held);
     // and the app side never got a pipe either
-    app.ws.send(Message::binary(vec![7u8; 125])).await.ok();
+    app.ws.send(Message::binary(vec![7u8; 141])).await.ok();
     assert!(closes_within(&mut app.ws, Duration::from_secs(3)).await.is_some());
 }
 
@@ -802,10 +816,10 @@ async fn the_first_message_counts_as_data_from_when_it_arrived_not_from_the_clai
     let mut host = register(addr, "h1").await;
     let mut app = app_connect(addr, &host, "a1").await;
     let c4 = next_bin(&mut host.ws).await.unwrap();
-    app.ws.send(Message::binary(vec![7u8; 125])).await.unwrap();
+    app.ws.send(Message::binary(vec![7u8; 141])).await.unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     let mut data = host_claim(addr, &host, &c4).await;
-    assert_eq!(next_bin(&mut data).await.unwrap().len(), 125, "the stored first message is delivered");
+    assert_eq!(next_bin(&mut data).await.unwrap().len(), 141, "the stored first message is delivered");
     let claimed = Instant::now();
     assert!(closes_within(&mut app.ws, Duration::from_secs(4)).await.is_some());
     assert!(claimed.elapsed() < Duration::from_millis(650), "idle ran from the first message, not from the claim: {:?}", claimed.elapsed());

@@ -8,7 +8,9 @@ use std::net::Ipv6Addr;
 
 pub const VER: u8 = 1;
 pub const MAX_GRANT_TTL_MS: u64 = 7 * 24 * 3600 * 1000;
-pub const FIRST_MSG_LENS: [usize; 2] = [125, 51];
+/// The two exact lengths of a first message: M1 of a general connection (141 bytes: x_id is 32 bytes, per the handshake contract layout)
+/// and P1 (51 bytes).
+pub const FIRST_MSG_LENS: [usize; 2] = [141, 51];
 pub const FIRST_MSG_MAX: usize = 1024;
 
 // ---- labels (spec §0): label || 0x00, nine of them -------------------------------------------
@@ -405,6 +407,14 @@ pub fn verify_prevoke(b: &[u8], aud: &[u8; 32], rpow_bits: u8) -> Result<[u8; 16
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_first_message_is_exactly_141_bytes_or_exactly_51() {
+        assert_eq!(super::FIRST_MSG_LENS, [141, 51]);
+        for n in [141usize, 51] { assert!(super::first_msg_len_ok(n), "{n}"); }
+        // 125 was M1 when x_id was 16 bytes; every neighbour of both lengths and the old value are refused
+        for n in [0usize, 1, 50, 52, 124, 125, 126, 140, 142, 192, 1024, 1025] { assert!(!super::first_msg_len_ok(n), "{n}"); }
+    }
+
     use super::*;
     #[test]
     fn labels_are_prefix_free() {

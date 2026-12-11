@@ -134,6 +134,6 @@ def run(path):
             raise SystemExit(f"negative vector {n['id']} was accepted by the independent verifier")
         count += 1
     # first message lengths
-    for c in v["first_message"]["cases"]: assert (c["len"] in (51, 125)) == c["ok"]
+    for c in v["first_message"]["cases"]: assert (c["len"] in (51, 141)) == c["ok"]
     print(f"OK: {len(P)} positives, {count} negatives, labels prefix-free")
 run(sys.argv[1])

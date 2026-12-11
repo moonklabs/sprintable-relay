@@ -202,7 +202,7 @@ fn main() {
     });
 
     // ---------- first-message lengths, label bytes, C6 until, layouts
-    let first_cases: Vec<Value> = [51usize, 125, 50, 52, 124, 126, 1, 1024, 1025].iter().map(|n| json!({ "len": n, "ok": first_msg_len_ok(*n) })).collect();
+    let first_cases: Vec<Value> = [51usize, 141, 50, 52, 125, 140, 142, 1, 1024, 1025].iter().map(|n| json!({ "len": n, "ok": first_msg_len_ok(*n) })).collect();
     let first = json!({ "allowed": FIRST_MSG_LENS, "max": FIRST_MSG_MAX, "cases": first_cases });
     let c6_cases = json!({ "now_ms": NOW, "max_token_ttl_s": MAX_TTL_S, "bound_ms": NOW + 2_592_000_000u64 + 86_400_000,
         "ok": [NOW + 2_592_000_000u64 + 86_400_000], "reject": [NOW + 2_592_000_000u64 + 86_400_001, u64::MAX],
