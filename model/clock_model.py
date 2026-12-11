@@ -3,6 +3,8 @@ REVIVED = a revoked, still-valid grant delivered (hard failure, must be 0).
 Variants: v110 (rules under test) and mutants m_nosync / m_rebase / m_nohwm / m_hwmwall / m_prune_settle / m_revoke_back
 (each must produce REVIVED > 0, otherwise the model is not testing that rule).
 Usage: python3 -I clock_model.py N variants days   |   python3 -I clock_model.py trace VAR SEED"""
+I64_MAX=2**63-1   # the relay stores times as i64 milliseconds
+
 import random, sys
 from multiprocessing import Pool
 DEBUG=False
@@ -57,7 +59,10 @@ class Relay:
                     s.disk['hwm']=max(s.disk['hwm'],sn); s.disk['recs'].pop(k,None); s.mem.pop(k)
     def revoke(s,T,key):
         if not s.up or s.reject_new: return None
-        u=s.safe(T)+REV_LIFE; s.disk['recs'][key]=max(s.disk['recs'].get(key,0),u); s.mem[key]=s.disk['recs'][key]; return u
+        sn=s.safe(T); old=s.disk['recs'].get(key)
+        if old is not None and old>sn: return old    # spec §5 R6-M2: a live key is answered at once - no disk write, expiry not extended
+        if sn>I64_MAX-REV_LIFE: return None                  # an expiry that does not fit is refused (fail closed), never wrapped
+        u=sn+REV_LIFE; s.disk['recs'][key]=u; s.mem[key]=u; return u
     def deliver(s,T,key,exp):
         if not s.up or not s.push: return False
         sn=s.safe(T)
@@ -116,9 +121,11 @@ def run(args, log=None, deliver_p=0.3):
             r.start(T-lag,T+off,synced); prev_sn=None
             if log is not None: flush(); log.append(['start',T-lag,T+off,synced,snap(r)])
         if rng.random()<0.004 and rev_n<12:
-            key=rev_n; rev_n+=1; u=r.revoke(T-lag,key); L(f'REVOKE k={key} until-T={(u-T)/H if u else None}')
+            if rev_n>0 and rng.random()<0.3: key=rng.randrange(rev_n)      # a repeated key: a live one is answered with its stored expiry and nothing is written
+            else: key=rev_n; rev_n+=1
+            u=r.revoke(T-lag,key); L(f'REVOKE k={key} until-T={(u-T)/H if u else None}')
             if log is not None: flush(); log.append(['revoke',T-lag,key,u,snap(r)])
-            if u is not None: revoked[key]=T+rng.randint(H,GRANT_MAX)
+            if u is not None and key not in revoked: revoked[key]=T+rng.randint(H,GRANT_MAX)
         if rng.random()<0.004 and plain_n<12:
             plain[1000+plain_n]=T+rng.randint(H,GRANT_MAX); plain_n+=1
         for key,exp in plain.items():        # never revoked: must not be delivered once really expired (T = true time)

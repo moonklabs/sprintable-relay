@@ -101,8 +101,8 @@ pub struct Relay {
     /// verification permits; public only so tests can hold them to saturate the pool deterministically
     #[doc(hidden)]
     pub verify: Arc<Semaphore>,
-    start: Instant,
-    wall0_ms: u64,
+    /// relay time: the wall clock read once at start, then only the monotonic clock that counts sleep (spec §5 `safe_now`)
+    clock: relay_clock::source::RelayNow,
     pub metrics: Metrics,
     housekeeping: std::sync::atomic::AtomicBool,
 }
@@ -124,8 +124,10 @@ fn hex32(s: &str) -> Option<[u8; 32]> { let v = hex::decode(s).ok()?; v.try_into
 fn hex16(s: &str) -> Option<[u8; 16]> { let v = hex::decode(s).ok()?; v.try_into().ok() }
 
 impl Relay {
-    pub fn new(cfg: Config, wall_now_ms: u64) -> Arc<Relay> {
-        let r = Arc::new(Relay { verify: Arc::new(Semaphore::new(cfg.verify_pool)), preauth: Mutex::new(Preauth::new(cfg.preauth)), upgrades: Mutex::new(WindowLimiter::new(cfg.upgrades_per_min, 60_000, Caps::with_share(cfg.upgrade_table_keys, 5))), cfg, hosts: Mutex::new(HashMap::new()), conns: Mutex::new(HashMap::new()), start: Instant::now(), wall0_ms: wall_now_ms, metrics: Metrics::default(), housekeeping: std::sync::atomic::AtomicBool::new(false) });
+    pub fn new(cfg: Config, wall_now_ms: u64) -> Arc<Relay> { Relay::with_clock(cfg, relay_clock::source::RelayNow::start(wall_now_ms)) }
+    /// the clock is a parameter so a test can make the machine sleep
+    pub fn with_clock(cfg: Config, clock: relay_clock::source::RelayNow) -> Arc<Relay> {
+        let r = Arc::new(Relay { verify: Arc::new(Semaphore::new(cfg.verify_pool)), preauth: Mutex::new(Preauth::new(cfg.preauth)), upgrades: Mutex::new(WindowLimiter::new(cfg.upgrades_per_min, 60_000, Caps::with_share(cfg.upgrade_table_keys, 5))), cfg, hosts: Mutex::new(HashMap::new()), conns: Mutex::new(HashMap::new()), clock, metrics: Metrics::default(), housekeeping: std::sync::atomic::AtomicBool::new(false) });
         r.ensure_housekeeping();
         r
     }
@@ -160,9 +162,13 @@ impl Relay {
             }
         });
     }
-    /// stand-in for `safe_now`: wall time at start plus monotonic elapsed (the durable revocation clock replaces this).
-    pub fn now_ms(&self) -> u64 { self.wall0_ms + self.start.elapsed().as_millis() as u64 }
-    pub fn mono_ms(&self) -> u64 { self.start.elapsed().as_millis() as u64 }
+    /// `relay_now_ms` (spec §5): the wall time read at start plus the monotonic time since, counting time the machine slept.
+    /// The durable revocation clock adds its high-water mark on top when push is on.
+    pub fn now_ms(&self) -> u64 { self.clock.now_ms() }
+    /// `(now_ms, mono_ms)` from one clock reading (see `RelayNow::stamp`)
+    pub fn stamp(&self) -> (u64, u64) { self.clock.stamp() }
+    /// milliseconds since start on the same sleep-counting clock as `now_ms` (pipe lives, token ends, rate windows)
+    pub fn mono_ms(&self) -> u64 { self.clock.elapsed_ms() }
     /// Slots (waiting or established) across all hosts; for tests.
     #[doc(hidden)]
     pub fn slot_count(&self) -> usize { let hs: Vec<_> = self.hosts.lock().unwrap().values().cloned().collect(); hs.iter().map(|h| h.lock().unwrap().entry.slot_count()).sum() }
@@ -428,10 +434,10 @@ impl Relay {
     #[allow(clippy::type_complexity)]
     fn admit_a2(&self, akh: [u8; 32], m: p::A2, host_id: &HostId, ip: IpAddr, by: TInstant)
         -> Result<(GrantedConn, Arc<Mutex<HostInner>>, watch::Receiver<bool>, oneshot::Receiver<Ws>), ()> {
-        let now = self.now_ms();
         let host = self.hosts.lock().unwrap().get(host_id).cloned().ok_or(())?;
         let mut g = host.lock().unwrap();
-        let req = AdmitReq { now_ms: now, mono_ms: self.mono_ms(), token_app_key_hash: m.token.app_key_hash, app_key_hash: akh,
+        let (now, mono) = self.stamp(); // one reading, taken after the locks: the token's remaining life becomes a deadline on the same instant
+        let req = AdmitReq { now_ms: now, mono_ms: mono, token_app_key_hash: m.token.app_key_hash, app_key_hash: akh,
             token_exp_ms: m.token.exp_ms, pairing_ref: m.token.body_hash(), ip: ip_prefix(ip) };
         let inner = &mut *g;
         // the host may have gone between the lookup and this lock: its kill signal is raised under this same lock
@@ -605,6 +611,18 @@ mod tests {
         assert!(relay.hosts.try_lock().is_ok(), "the table is free while the door waits for the host");
         drop(held);
         door.abort();
+    }
+
+    static SLEEPY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(10_000);
+    #[tokio::test]
+    async fn every_deadline_clock_of_the_relay_counts_the_time_the_machine_slept() {
+        // a machine that sleeps for an hour: relay time (now_ms) and the clock that pipe lives, token ends and rate windows run on (mono_ms) both move
+        use std::sync::atomic::Ordering::SeqCst;
+        let r = Relay::with_clock(Config::new([0u8; 32]), relay_clock::source::RelayNow::with_source(1_000_000, || Some(SLEEPY.load(SeqCst))));
+        let (n0, m0) = (r.now_ms(), r.mono_ms());
+        SLEEPY.fetch_add(3_600_000, SeqCst);
+        assert!(r.now_ms() >= n0 + 3_600_000, "now_ms ignored the sleep");
+        assert!(r.mono_ms() >= m0 + 3_600_000, "mono_ms ignored the sleep: a pipe would outlive its token");
     }
 
     #[tokio::test]
