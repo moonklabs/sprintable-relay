@@ -6,8 +6,8 @@ set -eu
 TAG="${1:-sprintable-relay:check}"
 NAME="relay-image-check-$$"
 PORT="${IMAGE_CHECK_PORT:-18080}"
-mfile="$(mktemp)"
-cleanup() { docker rm -f "$NAME" >/dev/null 2>&1 || true; rm -f "$mfile"; }
+mfile="$(mktemp)"; tdir="$(mktemp -d)"
+cleanup() { docker rm -f "$NAME" "$NAME-tls" >/dev/null 2>&1 || true; rm -f "$mfile"; rm -rf "$tdir"; }
 trap cleanup EXIT
 if [ "${SKIP_BUILD:-0}" = 1 ]; then docker image inspect "$TAG" >/dev/null 2>&1 || docker pull "$TAG"; else docker build -t "$TAG" .; fi
 
@@ -34,5 +34,26 @@ case "$uid" in ""|0|root) echo "FAIL: cannot show a non-root user for the proces
 mcode="$(curl -s -m 3 -o "$mfile" -w '%{http_code}' "http://127.0.0.1:$PORT/metrics")" && [ "$mcode" = 200 ] || { echo "FAIL: /metrics did not answer 200 in full (code '${mcode:-none}')"; exit 1; }
 grep -qx 'relay_hosts 0' "$mfile" || { echo "FAIL: /metrics has no 'relay_hosts 0' line"; exit 1; }
 [ "$(docker inspect "$NAME" --format '{{.HostConfig.ReadonlyRootfs}}')" = true ]
+# The production path is TLS in the process (spec section 7): run the same image with a throwaway certificate and talk TLS 1.3 and
+# TLS 1.2 to it. This is what proves the shipped binary's TLS on the machine that runs this script.
+chmod 755 "$tdir"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj /CN=localhost \
+  -addext subjectAltName=DNS:localhost -keyout "$tdir/k.pem" -out "$tdir/c.pem" >/dev/null 2>&1
+openssl pkcs8 -topk8 -nocrypt -in "$tdir/k.pem" -out "$tdir/key.pem" && mv "$tdir/c.pem" "$tdir/crt.pem" && rm -f "$tdir/k.pem"
+chmod 644 "$tdir"/*.pem
+TLSPORT="${IMAGE_CHECK_TLS_PORT:-18443}"
+docker run -d --name "$NAME-tls" --read-only --cap-drop ALL --security-opt no-new-privileges --memory 128m --pids-limit 256 \
+  -p "127.0.0.1:$TLSPORT:8443" -e RELAY_LISTEN=0.0.0.0:8443 -e RELAY_AUTHORITY=wss://localhost:8443 \
+  -e RELAY_TLS_CERT=/tls/crt.pem -e RELAY_TLS_KEY=/tls/key.pem -v "$tdir:/tls:ro" "$TAG" >/dev/null
+# `openssl s_client` pins the protocol version exactly (curl builds differ in what they can force); the answer must be the status line 200
+tls_get() { printf 'GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' \
+  | timeout 8 openssl s_client "-$1" -connect "127.0.0.1:$TLSPORT" -servername localhost -quiet 2>/dev/null | head -n 1 | grep -q '^HTTP/1.1 200'; }
+i=0; until tls_get tls1_2; do
+  i=$((i + 1)); [ "$i" -lt 30 ] || { echo "FAIL: TLS /ready never answered 200"; docker logs "$NAME-tls" 2>&1 | tail -5; exit 1; }
+  sleep 1
+done
+tls_get tls1_3 || { echo "FAIL: TLS 1.3 /ready did not answer 200"; exit 1; }
+tls_get tls1_2 || { echo "FAIL: TLS 1.2 /ready did not answer 200"; exit 1; }
+arch="$(docker image inspect "$TAG" --format '{{.Os}}/{{.Architecture}}')"
 size="$(docker image inspect "$TAG" --format '{{.Size}}')"
-echo "image ok: user=$user uid=$uid size=$size bytes"
+echo "image ok: user=$user uid=$uid size=$size bytes arch=$arch tls=1.2+1.3"
