@@ -4,3 +4,11 @@ target
 model
 tools
 ci
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+.github
+image-out
