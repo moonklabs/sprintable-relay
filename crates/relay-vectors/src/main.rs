@@ -191,16 +191,17 @@ fn main() {
     // ---------- mailbox (spec §1.9): put ticket (154 bytes), put body, take body
     let mb_n_g: [u8; 16] = id16("mb-n_g"); let mb_addr: [u8; 16] = id16("mb-addr");
     let mb_exp = NOW + 90_000;
-    let mb_ticket = make_mb_ticket(&host, &mb_n_g, mb_exp, &aud);
-    assert_eq!(mb_ticket.encode().len(), MB_TICKET_LEN);
-    assert!(check_mb_ticket(&mb_ticket.encode(), &aud, NOW).is_ok());
     let mb_blob: Vec<u8> = (0..560u32).map(|i| (i * 7 + 3) as u8).collect();
+    let mb_ticket = make_mb_ticket(&host, &mb_n_g, &mb_addr, &mb_blob, mb_exp, &aud);
+    assert_eq!(mb_ticket.encode().len(), MB_TICKET_LEN);
+    assert!(check_mb_ticket(&mb_ticket.encode(), &mb_addr, &mb_blob, &aud, NOW).is_ok());
     let mb_put = mb_put_body(&mb_addr, &mb_ticket, &mb_blob);
     assert_eq!(parse_mb_put(&mb_put).unwrap().blob, mb_blob);
     let mb_take = mb_take_body(&mb_n_g, &mb_addr);
     assert_eq!(parse_mb_take(&mb_take).unwrap(), MbTake { n_g: mb_n_g, addr: mb_addr });
     let mb_blob_max = vec![0x5Au8; MB_BLOB_MAX];
-    let mb_put_max = mb_put_body(&mb_addr, &mb_ticket, &mb_blob_max);
+    let mb_ticket_max = make_mb_ticket(&host, &mb_n_g, &mb_addr, &mb_blob_max, mb_exp, &aud);
+    let mb_put_max = mb_put_body(&mb_addr, &mb_ticket_max, &mb_blob_max);
     assert_eq!(mb_put_max.len(), MB_PUT_MAX);
     let mut mbneg: Vec<Value> = Vec::new();
     {
@@ -208,9 +209,10 @@ fn main() {
             assert_eq!(got.err().map(|e| e.as_word()), Some(expect), "{id}");
             mbneg.push(json!({ "id": id, "kind": kind, "hex": h(bytes), "context": ctx, "expect": expect }));
         };
-        let tctx = json!({ "aud_hash": h(&aud), "now_ms": NOW });
+        // every ticket case names the address and the blob (as its sha-256) the put carries: the signature covers both
+        let tctx = json!({ "aud_hash": h(&aud), "now_ms": NOW, "addr": h(&mb_addr), "blob_sha256": h(&sha256(&[&mb_blob])) });
         let tk = mb_ticket.encode();
-        let t = |b: &[u8]| check_mb_ticket(b, &aud, NOW).map(|_| ());
+        let t = |b: &[u8]| check_mb_ticket(b, &mb_addr, &mb_blob, &aud, NOW).map(|_| ());
         addm("mb-ticket-153-bytes", "mb_ticket", &tk[..153], tctx.clone(), "bad_message", t(&tk[..153]));
         let mut b = tk.clone(); b.push(0);
         addm("mb-ticket-155-bytes", "mb_ticket", &b, tctx.clone(), "bad_message", t(&b));
@@ -224,19 +226,26 @@ fn main() {
         addm("mb-ticket-sig-der-shaped", "mb_ticket", &b, tctx.clone(), "refused_auth", t(&b));
         let mut b = tk.clone(); b[40] ^= 1;
         addm("mb-ticket-host-point-off-curve", "mb_ticket", &b, tctx.clone(), "refused_auth", t(&b));
-        addm("mb-ticket-other-aud", "mb_ticket", &tk, json!({ "aud_hash": h(&other_aud), "now_ms": NOW }), "refused_auth", check_mb_ticket(&tk, &other_aud, NOW).map(|_| ()));
+        addm("mb-ticket-other-aud", "mb_ticket", &tk, json!({ "aud_hash": h(&other_aud), "now_ms": NOW, "addr": h(&mb_addr), "blob_sha256": h(&sha256(&[&mb_blob])) }), "refused_auth", check_mb_ticket(&tk, &mb_addr, &mb_blob, &other_aud, NOW).map(|_| ()));
+        // app contract 15.3-f: the same ticket bytes, but the put names another address / another blob / a blob one bit off
+        let addr2: [u8; 16] = id16("mb-addr-other");
+        addm("mb-ticket-other-addr", "mb_ticket", &tk, json!({ "aud_hash": h(&aud), "now_ms": NOW, "addr": h(&addr2), "blob_sha256": h(&sha256(&[&mb_blob])) }), "refused_auth", check_mb_ticket(&tk, &addr2, &mb_blob, &aud, NOW).map(|_| ()));
+        let blob2: Vec<u8> = (0..560u32).map(|i| (i * 11 + 5) as u8).collect();
+        addm("mb-ticket-other-blob", "mb_ticket", &tk, json!({ "aud_hash": h(&aud), "now_ms": NOW, "addr": h(&mb_addr), "blob_sha256": h(&sha256(&[&blob2])) }), "refused_auth", check_mb_ticket(&tk, &mb_addr, &blob2, &aud, NOW).map(|_| ()));
+        let mut blob3 = mb_blob.clone(); blob3[559] ^= 1;
+        addm("mb-ticket-blob-one-bit-off", "mb_ticket", &tk, json!({ "aud_hash": h(&aud), "now_ms": NOW, "addr": h(&mb_addr), "blob_sha256": h(&sha256(&[&blob3])) }), "refused_auth", check_mb_ticket(&tk, &mb_addr, &blob3, &aud, NOW).map(|_| ()));
         let mut b = tk.clone(); b[66] ^= 1; // another n_g under the same signature
         addm("mb-ticket-n_g-changed", "mb_ticket", &b, tctx.clone(), "refused_auth", t(&b));
         let mut b = tk.clone(); b[89] ^= 1; // another exp_ms under the same signature
         addm("mb-ticket-exp-changed", "mb_ticket", &b, tctx.clone(), "refused_auth", t(&b));
-        let t_past = make_mb_ticket(&host, &mb_n_g, NOW, &aud);
+        let t_past = make_mb_ticket(&host, &mb_n_g, &mb_addr, &mb_blob, NOW, &aud);
         addm("mb-ticket-exp-equals-now", "mb_ticket", &t_past.encode(), tctx.clone(), "token_expired", t(&t_past.encode()));
-        let t_far = make_mb_ticket(&host, &mb_n_g, NOW + MB_TTL_MS + 1, &aud);
+        let t_far = make_mb_ticket(&host, &mb_n_g, &mb_addr, &mb_blob, NOW + MB_TTL_MS + 1, &aud);
         addm("mb-ticket-exp-over-120s-ahead", "mb_ticket", &t_far.encode(), tctx.clone(), "token_expired", t(&t_far.encode()));
         // far from zero: 120.001 s ahead is refused whatever the magnitude (the rule is a subtraction, no overflow)
         let now_big = u64::MAX - 200_000;
-        let t_ovf = make_mb_ticket(&host, &mb_n_g, now_big + MB_TTL_MS + 1, &aud);
-        addm("mb-ticket-exp-120001ms-ahead-at-huge-now", "mb_ticket", &t_ovf.encode(), json!({ "aud_hash": h(&aud), "now_ms": now_big }), "token_expired", check_mb_ticket(&t_ovf.encode(), &aud, now_big).map(|_| ()));
+        let t_ovf = make_mb_ticket(&host, &mb_n_g, &mb_addr, &mb_blob, now_big + MB_TTL_MS + 1, &aud);
+        addm("mb-ticket-exp-120001ms-ahead-at-huge-now", "mb_ticket", &t_ovf.encode(), json!({ "aud_hash": h(&aud), "now_ms": now_big, "addr": h(&mb_addr), "blob_sha256": h(&sha256(&[&mb_blob])) }), "token_expired", check_mb_ticket(&t_ovf.encode(), &mb_addr, &mb_blob, &aud, now_big).map(|_| ()));
         let none = json!({});
         let pp = |b: &[u8]| parse_mb_put(b).map(|_| ());
         addm("mb-put-trailing-byte", "mb_put", &[mb_put.clone(), vec![0]].concat(), none.clone(), "bad_message", pp(&[mb_put.clone(), vec![0]].concat()));
@@ -331,7 +340,8 @@ fn main() {
             "push_request": { "hex": h(&push_req), "len": push_req.len() },
             "prevoke": { "hex": h(&prevoke), "len": prevoke.len(), "pow_nonce": rp, "rpow_hash_hex": h(&rpow_hash(&aud, &pa, rp)), "app_digest16": h(&akh[..16]) },
             "mb_ticket": { "hex": h(&mb_ticket.encode()), "len": MB_TICKET_LEN, "n_g": h(&mb_n_g), "exp_ms": mb_exp, "now_ms": NOW,
-                           "sign_input_hex": h(&mb_ticket_sign_input(VER, &ph, &mb_n_g, mb_exp, &aud)) },
+                           "addr": h(&mb_addr), "blob_sha256": h(&sha256(&[&mb_blob])),
+                           "sign_input_hex": h(&mb_ticket_sign_input(VER, &ph, &mb_n_g, &mb_addr, &sha256(&[&mb_blob]), mb_exp, &aud)) },
             "mb_put": { "hex": h(&mb_put), "len": mb_put.len(), "addr": h(&mb_addr), "blob_len": mb_blob.len(), "blob_sha256": h(&sha256(&[&mb_blob])) },
             "mb_put_max": { "hex": h(&mb_put_max), "len": mb_put_max.len(), "blob_len": MB_BLOB_MAX },
             "mb_take": { "hex": h(&mb_take), "len": mb_take.len(), "n_g": h(&mb_n_g), "addr": h(&mb_addr) }

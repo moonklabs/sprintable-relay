@@ -160,6 +160,8 @@ impl Mailbox {
         if let Some(e) = self.map.get(&n_g) {
             if Self::expired(e, now) { self.remove(&n_g); } else { return Err(PutDeny::Replay); }
         }
+        // only expired entries go here, and an expired entry already answers exactly like an absent one (take / put treat it as gone), so this
+        // cleanup changes nothing a caller can see even when the put is refused below; the one-second housekeeping does the same sweep anyway
         if self.map.len() >= self.cfg.max_entries { self.sweep(now); }
         if self.map.len() >= self.cfg.max_entries { return Err(PutDeny::Full); }
         if self.host_live.get(&host).copied().unwrap_or(0) >= self.cfg.per_host_live { return Err(PutDeny::HostCap); }

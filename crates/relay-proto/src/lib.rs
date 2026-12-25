@@ -474,18 +474,21 @@ impl MbTicket {
     }
     pub fn host_id(&self) -> [u8; 32] { host_id(&self.pub_h) }
 }
-/// `label.mbput ‖ ver ‖ pubH_raw ‖ n_g ‖ u64(exp_ms) ‖ aud_hash` (the address is not signed: the phone picks the code after the ticket exists)
-pub fn mb_ticket_sign_input(ver: u8, pub_h: &[u8; 65], n_g: &[u8; 16], exp_ms: u64, aud: &[u8; 32]) -> Vec<u8> {
-    sign_input(label::MBPUT, &[&[ver], pub_h, n_g, &exp_ms.to_be_bytes(), aud])
+/// `label.mbput ‖ ver ‖ pubH_raw ‖ n_g ‖ addr ‖ sha256(blob) ‖ u64(exp_ms) ‖ aud_hash`. The ticket stays 154 bytes: `addr` and the blob
+/// hash are NOT carried in it, the relay recomputes them from the put body, so a ticket works for that address and that blob only
+/// (app contract 15.3-f: the ticket is signed over `{n_g, addr, blob_sha256, exp}`).
+pub fn mb_ticket_sign_input(ver: u8, pub_h: &[u8; 65], n_g: &[u8; 16], addr: &[u8; 16], blob_sha: &[u8; 32], exp_ms: u64, aud: &[u8; 32]) -> Vec<u8> {
+    sign_input(label::MBPUT, &[&[ver], pub_h, n_g, addr, blob_sha, &exp_ms.to_be_bytes(), aud])
 }
-pub fn make_mb_ticket(sk: &SigningKey, n_g: &[u8; 16], exp_ms: u64, aud: &[u8; 32]) -> MbTicket {
+pub fn mb_blob_hash(blob: &[u8]) -> [u8; 32] { sha256(&[blob]) }
+pub fn make_mb_ticket(sk: &SigningKey, n_g: &[u8; 16], addr: &[u8; 16], blob: &[u8], exp_ms: u64, aud: &[u8; 32]) -> MbTicket {
     let pub_h = pub_raw(sk);
-    let sig = sign_low_s(sk, &mb_ticket_sign_input(VER, &pub_h, n_g, exp_ms, aud));
+    let sig = sign_low_s(sk, &mb_ticket_sign_input(VER, &pub_h, n_g, addr, &mb_blob_hash(blob), exp_ms, aud));
     MbTicket { ver: VER, pub_h, n_g: *n_g, exp_ms, sig }
 }
-/// The signature check alone (curve point, low s, signature over this relay's `aud_hash`).
-pub fn verify_mb_ticket(t: &MbTicket, aud: &[u8; 32]) -> Result<(), Reject> {
-    verify_low_s(&t.pub_h, &mb_ticket_sign_input(t.ver, &t.pub_h, &t.n_g, t.exp_ms, aud), &t.sig)
+/// The signature check alone (curve point, low s, signature over this relay's `aud_hash`, the address and the blob hash).
+pub fn verify_mb_ticket(t: &MbTicket, addr: &[u8; 16], blob_sha: &[u8; 32], aud: &[u8; 32]) -> Result<(), Reject> {
+    verify_low_s(&t.pub_h, &mb_ticket_sign_input(t.ver, &t.pub_h, &t.n_g, addr, blob_sha, t.exp_ms, aud), &t.sig)
 }
 /// A ticket is usable now when `now < exp_ms <= now + 120 s`, written as a subtraction so no u64 can overflow.
 pub fn mb_ticket_time_ok(now_ms: u64, exp_ms: u64) -> bool {
@@ -515,9 +518,9 @@ pub fn parse_mb_take(b: &[u8]) -> Result<MbTake, Reject> {
 pub fn mb_take_body(n_g: &[u8; 16], addr: &[u8; 16]) -> Vec<u8> { let mut v = vec![VER]; v.extend_from_slice(n_g); v.extend_from_slice(addr); v }
 /// Shape, then time, then signature: the full ticket check as one function (the vectors use it; the server runs the same steps
 /// in the same order but looks the host up between time and signature).
-pub fn check_mb_ticket(b: &[u8], aud: &[u8; 32], now_ms: u64) -> Result<MbTicket, Reject> {
+pub fn check_mb_ticket(b: &[u8], addr: &[u8; 16], blob: &[u8], aud: &[u8; 32], now_ms: u64) -> Result<MbTicket, Reject> {
     let t = MbTicket::parse(b)?;
     if !mb_ticket_time_ok(now_ms, t.exp_ms) { return Err(Reject::TokenExpired); }
-    verify_mb_ticket(&t, aud)?;
+    verify_mb_ticket(&t, addr, &mb_blob_hash(blob), aud)?;
     Ok(t)
 }

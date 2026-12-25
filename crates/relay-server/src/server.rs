@@ -313,11 +313,12 @@ impl Relay {
             self.metrics.verify_pool_refused.fetch_add(1, Ordering::Relaxed); m.mb_put_rate.fetch_add(1, Ordering::Relaxed); return http::MB_RATE.to_vec();
         };
         m.mb_signature_checks.fetch_add(1, Ordering::Relaxed);
-        let (aud, t) = (self.cfg.aud, put.ticket.clone());
-        let sig_ok = tokio::task::spawn_blocking(move || { let r = p::verify_mb_ticket(&t, &aud).is_ok(); drop(permit); r }).await.unwrap_or(false);
+        // the signature also covers the address and the hash of the blob in THIS request (app contract 15.3-f): a ticket works for that put only
+        let (aud, t, addr, blob_sha) = (self.cfg.aud, put.ticket.clone(), put.addr, p::mb_blob_hash(&put.blob));
+        let sig_ok = tokio::task::spawn_blocking(move || { let r = p::verify_mb_ticket(&t, &addr, &blob_sha, &aud).is_ok(); drop(permit); r }).await.unwrap_or(false);
         if !sig_ok { return no(m); }
         let ticket_end = now_mono + (put.ticket.exp_ms - now_ms);
-        let Some(r) = self.with_mailbox(deadline, |mb| mb.put(now_mono, put.ticket.n_g, put.addr, &put.blob, host, ticket_end, g1, g2)).await else { return no(m) };
+        let Some(r) = self.with_mailbox(deadline, |mb| mb.put(self.mono_ms(), put.ticket.n_g, put.addr, &put.blob, host, ticket_end, g1, g2)).await else { return no(m) };
         match r {
             Ok(()) => { m.mb_put_ok.fetch_add(1, Ordering::Relaxed); http::MB_PUT_OK.to_vec() }
             Err(PutDeny::Full) => { m.mb_put_full.fetch_add(1, Ordering::Relaxed); http::MB_FULL.to_vec() }
@@ -351,8 +352,8 @@ impl Relay {
         let m = &self.metrics;
         if self.cfg.mailbox_max_entries == 0 { m.mb_take_no.fetch_add(1, Ordering::Relaxed); return http::MB_NO.to_vec(); }
         let Ok(t) = p::parse_mb_take(body) else { m.mb_take_no.fetch_add(1, Ordering::Relaxed); return http::MB_NO.to_vec() };
-        let now = self.mono_ms();
-        let Some(r) = self.with_mailbox(deadline, |mb| mb.take(now, &t.n_g, &t.addr)).await else { m.mb_take_no.fetch_add(1, Ordering::Relaxed); return http::MB_NO.to_vec() };
+        // the time is read INSIDE the lock: a request that waited for the lock must judge expiry by the moment it holds it (codex PR round, M1)
+        let Some(r) = self.with_mailbox(deadline, |mb| mb.take(self.mono_ms(), &t.n_g, &t.addr)).await else { m.mb_take_no.fetch_add(1, Ordering::Relaxed); return http::MB_NO.to_vec() };
         match r {
             Take::Hit(blob) => { m.mb_take_ok.fetch_add(1, Ordering::Relaxed); http::mb_blob(&blob) }
             _ => { m.mb_take_no.fetch_add(1, Ordering::Relaxed); http::MB_NO.to_vec() }
