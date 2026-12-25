@@ -6,7 +6,10 @@
 #     -e RELAY_AUTHORITY=wss://relay.example.org sprintable-relay
 #
 # TLS is either terminated in front (plain listener, the default here) or by the relay itself: mount a certificate and a key
-# and set RELAY_TLS_CERT / RELAY_TLS_KEY. Probe `GET /ready` from outside (the image has no shell and no curl).
+# and set RELAY_TLS_CERT / RELAY_TLS_KEY. The public port answers /health only. /ready and /metrics are on the admin address
+# (RELAY_ADMIN_ADDR, default 127.0.0.1:9090 = inside the container only); to reach them from outside publish that port on a private
+# address and set RELAY_ADMIN_ADDR=0.0.0.0:9090 with RELAY_ADMIN_TOKEN (a non-loopback admin address does not start without a token).
+# The image has no shell and no curl: probe from outside.
 
 # Both bases are pinned by digest so that one locked checkout gives one image. To move them: `docker buildx imagetools inspect <tag>`.
 FROM rust:1.98-slim-bookworm@sha256:ff521445a372125ed4f76e1453a1f8098f2d05332d1601d30db1c1f62757e730 AS build

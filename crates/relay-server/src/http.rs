@@ -19,6 +19,8 @@ pub struct Head {
     pub content_length: Option<usize>,
     /// body bytes that arrived in the same read as the head
     pub body_start: Vec<u8>,
+    /// the `Authorization` header as sent (only the admin listener reads it)
+    pub authorization: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -52,7 +54,7 @@ pub async fn read_head<R: AsyncRead + Unpin>(r: &mut R, limit: Duration) -> Resu
                     first.and_then(|h| std::str::from_utf8(h.value).ok()).map(str::trim).filter(|v| !v.is_empty() && v.len() <= 6 && v.bytes().all(|b| b.is_ascii_digit())).and_then(|v| v.parse().ok())
                 } else { None };
                 let body_start = if is_post { buf[end..].to_vec() } else { Vec::new() };
-                return Ok(Head { path, upgrade_ws: upgrade && conn_up && version_ok && key.is_some(), ws_key: key, post: is_post, content_length, body_start });
+                return Ok(Head { path, upgrade_ws: upgrade && conn_up && version_ok && key.is_some(), ws_key: key, post: is_post, content_length, body_start, authorization: get("authorization") });
             }
             Ok(httparse::Status::Partial) => continue,
             Err(_) => return Err(HeadError::Malformed),

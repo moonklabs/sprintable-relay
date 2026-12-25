@@ -30,15 +30,23 @@ async fn main() {
         _ => die("RELAY_TLS_CERT and RELAY_TLS_KEY must be set together".into()),
     };
     let mut cfg = Config::new(relay_proto::aud_hash(&canonical));
+    // what is exposed and what a registering host must prove (spec section 7): a refusal here is a refusal to start, before any socket is bound
+    let ops = relay_server::settings::parse_ops(&env, &listen, acceptor.is_some()).unwrap_or_else(|e| die(e));
+    cfg.pow_bits = ops.pow_bits;
+    if let Some(n) = ops.max_hosts { cfg.max_hosts = n; }
     // mailbox table size (spec §1.9): 0 turns the mailbox off, more than 65536 is a mistake
     if let Some(v) = env("RELAY_MAILBOX_MAX_ENTRIES") {
         cfg.mailbox_max_entries = v.parse().ok().filter(|n| *n <= relay_core::mailbox::MAX_ENTRIES_LIMIT).unwrap_or_else(|| die("RELAY_MAILBOX_MAX_ENTRIES must be a number from 0 to 8192".into()));
     }
     let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
     let relay = Relay::new(cfg, wall);
+    let admin = tokio::net::TcpListener::bind(ops.admin_addr).await.unwrap_or_else(|e| die(format!("bind {}: {e}", ops.admin_addr)));
     let l = tokio::net::TcpListener::bind(&listen).await.unwrap_or_else(|e| die(format!("bind {listen}: {e}")));
     // the address that was really bound (a configured port 0 becomes the port the system chose): tests and scripts read it from here
     let bound = l.local_addr().map_or_else(|_| listen.clone(), |a| a.to_string());
     eprintln!("relay {canonical} listening on {bound} ({})", if acceptor.is_some() { "tls" } else { "plain" });
+    eprintln!("admin (/health /ready /metrics) listening on {} ({}); registration proof of work {} bits{}", admin.local_addr().map_or_else(|_| ops.admin_addr.to_string(), |a| a.to_string()),
+        if ops.admin_token.is_some() { "token required" } else { "loopback, no token" }, ops.pow_bits, if ops.public { "; public start conditions checked" } else { "" });
+    tokio::spawn(relay_server::admin::serve_admin(relay.clone(), admin, ops.admin_token.clone()));
     tls::serve(relay, l, acceptor, max_conns).await;
 }

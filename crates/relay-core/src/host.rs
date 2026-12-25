@@ -14,10 +14,13 @@ pub const NEW_PER_MINUTE: usize = 30;
 pub trait ControlView {
     fn is_open(&self) -> bool;
     fn is_revoked(&self, app_key_hash: &[u8; 32], now_ms: u64) -> bool;
+    /// relay time (ms) of the host's last installed revocation (0 = none)
+    fn last_revoked_ms(&self) -> u64 { 0 }
 }
 impl ControlView for crate::control::ControlSession {
     fn is_open(&self) -> bool { self.phase() == crate::control::Phase::Open }
     fn is_revoked(&self, k: &[u8; 32], now_ms: u64) -> bool { crate::control::ControlSession::is_revoked(self, k, now_ms) }
+    fn last_revoked_ms(&self) -> u64 { crate::control::ControlSession::last_revoked_ms(self) }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -34,6 +37,8 @@ pub struct AdmitReq {
     /// hash of the app key that signed A2.
     pub app_key_hash: [u8; 32],
     pub token_exp_ms: u64,
+    /// `nbf_ms` of the token: when the host issued it
+    pub token_nbf_ms: u64,
     /// SHA-256 of the normalised pairing-token body (used only for pairing tokens).
     pub pairing_ref: [u8; 32],
     pub ip: IpPrefix,
@@ -62,6 +67,10 @@ impl HostEntry {
         if !ctl.is_open() { return Err(Refuse::NotOpen); }
         let pairing = r.token_app_key_hash == [0u8; 32];
         if !pairing && ctl.is_revoked(&r.app_key_hash, r.now_ms) { return Err(Refuse::Revoked); }
+        // a pairing token belongs to no device yet, so the revoked-key list cannot stop it; the TIME can: once the host has cut a device, its unused pairing tokens issued
+        // before that are void (a new QR is a new token and passes)
+        let last = ctl.last_revoked_ms();
+        if pairing && last > 0 && r.token_nbf_ms <= last { return Err(Refuse::Revoked); }
         while self.admitted.front().map_or(false, |t| r.mono_ms.saturating_sub(*t) >= 60_000) { self.admitted.pop_front(); }
         if self.admitted.len() >= NEW_PER_MINUTE { return Err(Refuse::Rate); }
         if self.slots.len() >= self.max_pipes { return Err(Refuse::HostFull); }
