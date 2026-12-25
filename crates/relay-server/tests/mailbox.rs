@@ -344,3 +344,17 @@ async fn a_ticket_works_only_for_the_address_and_the_blob_it_was_signed_over() {
     assert_eq!(post(addr, "/r/v1/mb/put", &p::mb_put_body(&a, &t, &blob)).await.status, 204);
     assert_eq!(post(addr, "/r/v1/mb/take", &p::mb_take_body(&n_g, &a)).await.body, blob);
 }
+
+/// codex delta, M2: a request whose deadline is already past when it gets the lock does nothing, whether or not the lock was busy.
+#[tokio::test]
+async fn a_request_that_gets_a_free_lock_after_its_deadline_changes_nothing() {
+    // refusal_delay 0: the deadline is the moment the request is complete, so it is always past by the time the lock is tried
+    let (relay, addr) = start(|c| c.refusal_delay = Duration::from_millis(0)).await;
+    let h = register(addr, "h1").await;
+    let late = || relay.metrics.mb_late.load(std::sync::atomic::Ordering::Relaxed);
+    let before = late();
+    let r = post(addr, "/r/v1/mb/put", &put_for(&h, [1; 16], [2; 16], b"sealed", &relay, 60_000)).await;
+    assert_eq!((r.status, r.head.as_str(), r.body.len()), (404, NO, 0));
+    assert_eq!(late(), before + 1);
+    assert_eq!(relay.render_metrics().lines().find(|l| l.starts_with("relay_mailbox_entries")).unwrap(), "relay_mailbox_entries 0");
+}

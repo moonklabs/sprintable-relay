@@ -331,16 +331,22 @@ impl Relay {
     async fn with_mailbox<R>(&self, deadline: TInstant, f: impl FnOnce(&mut Mailbox) -> R) -> Option<R> {
         let mut f = Some(f);
         loop {
-            if let Some(r) = self.try_mailbox(&mut f) { return Some(r); }
+            match self.try_mailbox(&mut f, deadline) {
+                Some(Some(r)) => return Some(r),
+                // the lock came free but the deadline is already past: do nothing, the same as a lock that never came (codex delta, M2)
+                Some(None) => { self.metrics.mb_late.fetch_add(1, Ordering::Relaxed); return None; }
+                None => {}
+            }
             if TInstant::now() >= deadline { self.metrics.mb_late.fetch_add(1, Ordering::Relaxed); return None; }
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }
     /// The lock is taken and given back inside this plain function, so no guard can live across an await.
-    fn try_mailbox<R, F: FnOnce(&mut Mailbox) -> R>(&self, f: &mut Option<F>) -> Option<R> {
+    /// `None` = the lock is busy; `Some(None)` = had the lock but `deadline` is past (nothing was run); `Some(Some(r))` = ran.
+    fn try_mailbox<R, F: FnOnce(&mut Mailbox) -> R>(&self, f: &mut Option<F>, deadline: TInstant) -> Option<Option<R>> {
         match self.mailbox.try_lock() {
-            Ok(mut g) => Some((f.take().expect("run once"))(&mut g)),
-            Err(std::sync::TryLockError::Poisoned(p)) => Some((f.take().expect("run once"))(&mut p.into_inner())),
+            Ok(mut g) => Some(if TInstant::now() >= deadline { None } else { Some((f.take().expect("run once"))(&mut g)) }),
+            Err(std::sync::TryLockError::Poisoned(p)) => Some(if TInstant::now() >= deadline { None } else { Some((f.take().expect("run once"))(&mut p.into_inner())) }),
             Err(std::sync::TryLockError::WouldBlock) => None,
         }
     }

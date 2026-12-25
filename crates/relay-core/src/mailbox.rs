@@ -40,10 +40,10 @@ impl Config {
 
 /// Why a put was refused. Everything but `Full` is the same `no` outside (spec §1.9 B.2); the word is for the tests.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum PutDeny { Replay, HostCap, Block24Cap, Block16Cap, Full, Disabled }
+pub enum PutDeny { Replay, HostCap, Block24Cap, Block16Cap, Full, Disabled, TicketEnded }
 impl PutDeny {
     pub fn word(self) -> &'static str {
-        match self { PutDeny::Replay => "mb_replay", PutDeny::HostCap => "mb_host_cap", PutDeny::Block24Cap | PutDeny::Block16Cap => "mb_prefix_cap",
+        match self { PutDeny::TicketEnded => "mb_ticket_ended", PutDeny::Replay => "mb_replay", PutDeny::HostCap => "mb_host_cap", PutDeny::Block24Cap | PutDeny::Block16Cap => "mb_prefix_cap",
             PutDeny::Full | PutDeny::Disabled => "mb_full" }
     }
 }
@@ -157,6 +157,8 @@ impl Mailbox {
     pub fn put(&mut self, now: u64, n_g: [u8; 16], addr: [u8; 16], blob: &[u8], host: [u8; 32], ticket_end: u64, g1: u64, g2: u64) -> Result<(), PutDeny> {
         if self.disabled() { return Err(PutDeny::Disabled); }
         if blob.is_empty() || blob.len() > BLOB_MAX { return Err(PutDeny::Replay); }
+        // the ticket was checked against the clock before the lock was had; a request that waited may find it over now (codex delta, M1)
+        if ticket_end <= now { return Err(PutDeny::TicketEnded); }
         if let Some(e) = self.map.get(&n_g) {
             if Self::expired(e, now) { self.remove(&n_g); } else { return Err(PutDeny::Replay); }
         }

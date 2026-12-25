@@ -206,3 +206,14 @@ fn a_host_or_block_key_is_gone_when_its_count_is_zero() {
     assert_eq!(m.host_live(&host(1)), 0);
     assert_eq!(m.key_counts(), (0, 0, 0));
 }
+
+#[test]
+fn a_put_whose_ticket_is_over_by_the_time_it_holds_the_lock_is_refused_and_changes_nothing() {
+    let mut m = mb(8);
+    // the ticket ended at T0 + 5 and the request only got the lock at T0 + 5 (or later)
+    assert_eq!(m.put(T0 + 5, ng(1), ad(1), b"x", host(1), T0 + 5, 1, 1), Err(PutDeny::TicketEnded));
+    assert_eq!(m.put(T0 + 9, ng(1), ad(1), b"x", host(1), T0 + 5, 1, 1), Err(PutDeny::TicketEnded));
+    assert_eq!(m.len(), 0);
+    // one millisecond of ticket left is enough
+    assert_eq!(m.put(T0 + 4, ng(1), ad(1), b"x", host(1), T0 + 5, 1, 1), Ok(()));
+}
