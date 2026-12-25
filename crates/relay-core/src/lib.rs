@@ -3,6 +3,7 @@
 //! capacity decisions are passed in, so every rule is testable with injected values.
 
 pub mod control;
+pub mod mailbox;
 pub mod ptoken;
 pub mod host;
 pub mod preauth;

@@ -2,6 +2,7 @@ use crate::conn::{Conn, Next};
 use crate::http::{self, Head};
 use relay_core::control::{Admit, C2Pre, CloseKind, ControlSession, Ctx, Event, Policy};
 use relay_core::host::{AdmitReq, HostEntry, Refuse};
+use relay_core::mailbox::{Config as MbConfig, Mailbox, PutDeny, Take};
 use relay_core::preauth::{Kind as PreKind, Limits as PreLimits, Preauth, Ticket};
 use relay_core::ptoken::ip_prefix;
 use relay_core::rate::{ip_keys, Caps, TokenBucket, WindowLimiter};
@@ -55,6 +56,19 @@ pub struct Config {
     pub pipe_burst_bytes: u64,
     /// concurrent signature verifications (spec §2 `VERIFY_POOL`); when none is free the request is refused
     pub verify_pool: usize,
+    /// mailbox table size (spec §1.9: live entries + spent markers; 0 = the mailbox is off and every put / take answers `no`)
+    pub mailbox_max_entries: usize,
+    /// per address per minute (spec §2): puts and takes; a request over the limit is answered 429 before the table is read
+    pub mailbox_puts_per_min: usize,
+    pub mailbox_takes_per_min: usize,
+    /// reading the body of a mailbox request ends at this time
+    pub mailbox_body_wait: Duration,
+    /// requests handled at once (bodies are <= 1197 bytes: this bounds the buffers)
+    pub mailbox_inflight: usize,
+    /// test hook: (/24 share, /16 share) of the mailbox instead of the spec values (32, 5 % of the table); `None` = the spec values
+    pub mailbox_block_shares: Option<(usize, usize)>,
+    /// test hook: live entries per host instead of the spec value 2 (used by the memory measurement, which needs many entries from few hosts)
+    pub mailbox_per_host_live: Option<usize>,
     /// test hook: a C2 signature check does not end (and keeps its permit) while this lock is held by the test
     #[doc(hidden)]
     pub c2_verify_gate: Option<Arc<Mutex<()>>>,
@@ -65,7 +79,8 @@ impl Config {
             head_wait: Duration::from_secs(5), c2_wait: Duration::from_secs(5), c8_wait: Duration::from_secs(5), a2_wait: Duration::from_secs(3),
             claim_wait: Duration::from_secs(5), refusal_delay: Duration::from_millis(300), half_open: Duration::from_secs(15),
             idle: Duration::from_secs(60), control_liveness: Duration::from_secs(3600), max_pipe_life: Duration::from_secs(24 * 3600), preauth: PreLimits::default(), upgrades_per_min: 60, upgrade_table_keys: 200_000, tick: Duration::from_secs(1), pipe_rate_bytes_per_s: 2 * 1024 * 1024, pipe_burst_bytes: 8 * 1024 * 1024,
-            verify_pool: std::thread::available_parallelism().map_or(2, |n| n.get()), c2_verify_gate: None }
+            verify_pool: std::thread::available_parallelism().map_or(2, |n| n.get()), mailbox_max_entries: 2048, mailbox_puts_per_min: 6, mailbox_takes_per_min: 20,
+            mailbox_body_wait: Duration::from_secs(5), mailbox_inflight: 64, mailbox_block_shares: None, mailbox_per_host_live: None, c2_verify_gate: None }
     }
 }
 
@@ -90,6 +105,13 @@ pub struct Metrics {
     pub housekeeping_passes: AtomicU64,
     /// C2 signature checks that ran on the pool (a C2 that fails its pow never counts)
     pub c2_signature_checks: AtomicU64,
+    /// mailbox answers by closed word (spec §1.9 B.6): only the outcome is counted, never a value
+    pub mb_put_ok: AtomicU64, pub mb_put_no: AtomicU64, pub mb_put_rate: AtomicU64, pub mb_put_full: AtomicU64,
+    pub mb_take_ok: AtomicU64, pub mb_take_no: AtomicU64, pub mb_take_rate: AtomicU64,
+    /// how many ticket signatures were checked (a put that fails a cheap check never counts: the order is tested)
+    pub mb_signature_checks: AtomicU64,
+    /// answers that left after their deadline (request complete + refusal_delay): load made them late, never the table
+    pub mb_late: AtomicU64,
 }
 
 pub struct Relay {
@@ -98,6 +120,10 @@ pub struct Relay {
     conns: Mutex<HashMap<ConnId, HostId>>,
     preauth: Mutex<Preauth>,
     upgrades: Mutex<WindowLimiter<[u8; 9]>>,
+    mailbox: Mutex<Mailbox>,
+    mb_puts: Mutex<WindowLimiter<[u8; 9]>>,
+    mb_takes: Mutex<WindowLimiter<[u8; 9]>>,
+    mb_inflight: Arc<Semaphore>,
     /// verification permits; public only so tests can hold them to saturate the pool deterministically
     #[doc(hidden)]
     pub verify: Arc<Semaphore>,
@@ -127,7 +153,11 @@ impl Relay {
     pub fn new(cfg: Config, wall_now_ms: u64) -> Arc<Relay> { Relay::with_clock(cfg, relay_clock::source::RelayNow::start(wall_now_ms)) }
     /// the clock is a parameter so a test can make the machine sleep
     pub fn with_clock(cfg: Config, clock: relay_clock::source::RelayNow) -> Arc<Relay> {
-        let r = Arc::new(Relay { verify: Arc::new(Semaphore::new(cfg.verify_pool)), preauth: Mutex::new(Preauth::new(cfg.preauth)), upgrades: Mutex::new(WindowLimiter::new(cfg.upgrades_per_min, 60_000, Caps::with_share(cfg.upgrade_table_keys, 5))), cfg, hosts: Mutex::new(HashMap::new()), conns: Mutex::new(HashMap::new()), clock, metrics: Metrics::default(), housekeeping: std::sync::atomic::AtomicBool::new(false) });
+        let r = Arc::new(Relay { verify: Arc::new(Semaphore::new(cfg.verify_pool)), preauth: Mutex::new(Preauth::new(cfg.preauth)), upgrades: Mutex::new(WindowLimiter::new(cfg.upgrades_per_min, 60_000, Caps::with_share(cfg.upgrade_table_keys, 5))),
+            mailbox: Mutex::new(Mailbox::new({ let mut c = MbConfig::new(cfg.mailbox_max_entries); if let Some((a, b)) = cfg.mailbox_block_shares { c.per_block24 = a; c.per_block16 = b; } if let Some(n) = cfg.mailbox_per_host_live { c.per_host_live = n; } c })),
+            mb_puts: Mutex::new(WindowLimiter::new(cfg.mailbox_puts_per_min, 60_000, Caps::with_share(cfg.upgrade_table_keys, 5))),
+            mb_takes: Mutex::new(WindowLimiter::new(cfg.mailbox_takes_per_min, 60_000, Caps::with_share(cfg.upgrade_table_keys, 5))),
+            mb_inflight: Arc::new(Semaphore::new(cfg.mailbox_inflight)), cfg, hosts: Mutex::new(HashMap::new()), conns: Mutex::new(HashMap::new()), clock, metrics: Metrics::default(), housekeeping: std::sync::atomic::AtomicBool::new(false) });
         r.ensure_housekeeping();
         r
     }
@@ -145,11 +175,16 @@ impl Relay {
         let weak = Arc::downgrade(r);
         tokio::spawn(async move {
             let mut last_hosts = Instant::now();
+            let mut last_mb = Instant::now();
             loop {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 let Some(me) = weak.upgrade() else { return };
                 me.metrics.housekeeping_passes.fetch_add(1, Ordering::Relaxed);
                 me.upgrades.lock().unwrap().maintain(me.mono_ms(), 20_000);
+                me.mb_puts.lock().unwrap().maintain(me.mono_ms(), 20_000);
+                me.mb_takes.lock().unwrap().maintain(me.mono_ms(), 20_000);
+                // the sweep never waits for the lock: a busy table is swept at the next tick
+                if last_mb.elapsed() >= Duration::from_secs(1) { last_mb = Instant::now(); if let Ok(mut mb) = me.mailbox.try_lock() { mb.sweep(me.mono_ms()); } }
                 if last_hosts.elapsed() >= me.cfg.tick {
                     last_hosts = Instant::now();
                     let hosts: Vec<_> = me.hosts.lock().unwrap().values().cloned().collect();
@@ -190,6 +225,7 @@ impl Relay {
 
     async fn route(self: Arc<Self>, mut io: Box<dyn Io>, head: Head, ip: IpAddr) {
         let path = head.path.split('?').next().unwrap_or("").to_string();
+        if head.post { return self.mailbox_door(io, head, path, ip).await; }
         let kind = if path == "/r/v1/host" { 0 }
             else if let Some(h) = path.strip_prefix("/r/v1/a/") { if hex32(h).is_some() { 1 } else { 9 } }
             else if let Some(c) = path.strip_prefix("/r/v1/h/") { if hex16(c).is_some() { 2 } else { 9 } }
@@ -226,6 +262,110 @@ impl Relay {
         }
     }
 
+    // ---- mailbox (spec §1.9): two POST routes; every answer leaves at "request complete + refusal_delay" ----------------------
+    async fn mailbox_door(self: Arc<Self>, mut io: Box<dyn Io>, head: Head, path: String, ip: IpAddr) {
+        let is_put = path == http::MB_PUT_PATH;
+        let (ukey, g1, g2) = ip_keys(ip);
+        let m = &self.metrics;
+        // a request over its address limit, or while too many are being handled, is answered 429 at once: that answer depends only on the
+        // address's own count (it is taken per request, whatever the request would find), never on the table
+        let rate_ok = {
+            let now = self.mono_ms();
+            if is_put { self.mb_puts.lock().unwrap().allow(&ukey, g1, g2, now) } else { self.mb_takes.lock().unwrap().allow(&ukey, g1, g2, now) }
+        };
+        let permit = self.mb_inflight.clone().try_acquire_owned().ok();
+        if !rate_ok || permit.is_none() {
+            (if is_put { &m.mb_put_rate } else { &m.mb_take_rate }).fetch_add(1, Ordering::Relaxed);
+            let _ = io.write_all(http::MB_RATE).await; let _ = io.shutdown().await; return;
+        }
+        let head_done = TInstant::now();
+        let want = match head.content_length { Some(n) if is_put && (p::MB_PUT_FIXED + 1..=p::MB_PUT_MAX).contains(&n) => Some(n), Some(n) if !is_put && n == p::MB_TAKE_LEN => Some(n), _ => None };
+        // a wrong or missing length is a "shape" fault (it has nothing to do with the table): answered `no` at head time + the floor
+        let body = match want {
+            Some(n) => http::read_body(&mut io, head.body_start.clone(), n, head_done + self.cfg.mailbox_body_wait).await,
+            None => None,
+        };
+        let done = if body.is_some() { TInstant::now() } else { head_done };
+        let deadline = done + self.cfg.refusal_delay;
+        let answer: Vec<u8> = match body {
+            None => { (if is_put { &m.mb_put_no } else { &m.mb_take_no }).fetch_add(1, Ordering::Relaxed); http::MB_NO.to_vec() }
+            Some(b) if is_put => self.mailbox_put(&b, g1, g2, deadline).await,
+            Some(b) => self.mailbox_take(&b, deadline).await,
+        };
+        drop(permit);
+        // one floor for every outcome: it ends `refusal_delay` after the request was complete, whatever the work took; an answer
+        // that is already late leaves at once (it is not delayed further)
+        if TInstant::now() < deadline { tokio::time::sleep_until(deadline).await; }
+        let _ = io.write_all(&answer).await; let _ = io.shutdown().await;
+    }
+
+    /// Order (spec B.3): shape → time → registered host (cheap checks first), then the signature on the pool, then the atomic insert.
+    async fn mailbox_put(&self, body: &[u8], g1: u64, g2: u64, deadline: TInstant) -> Vec<u8> {
+        let m = &self.metrics;
+        let no = |m: &Metrics| { m.mb_put_no.fetch_add(1, Ordering::Relaxed); http::MB_NO.to_vec() };
+        if self.cfg.mailbox_max_entries == 0 { return no(m); }
+        let Ok(put) = p::parse_mb_put(body) else { return no(m) };
+        let (now_ms, now_mono) = self.stamp();
+        if !p::mb_ticket_time_ok(now_ms, put.ticket.exp_ms) { return no(m); }
+        let host = put.ticket.host_id();
+        if !self.hosts.lock().unwrap().contains_key(&host) { return no(m); }
+        let Ok(permit) = self.verify.clone().try_acquire_owned() else {
+            self.metrics.verify_pool_refused.fetch_add(1, Ordering::Relaxed); m.mb_put_rate.fetch_add(1, Ordering::Relaxed); return http::MB_RATE.to_vec();
+        };
+        m.mb_signature_checks.fetch_add(1, Ordering::Relaxed);
+        // the signature also covers the address and the hash of the blob in THIS request (app contract 15.3-f): a ticket works for that put only
+        let (aud, t, addr, blob_sha) = (self.cfg.aud, put.ticket.clone(), put.addr, p::mb_blob_hash(&put.blob));
+        let sig_ok = tokio::task::spawn_blocking(move || { let r = p::verify_mb_ticket(&t, &addr, &blob_sha, &aud).is_ok(); drop(permit); r }).await.unwrap_or(false);
+        if !sig_ok { return no(m); }
+        let ticket_end = now_mono + (put.ticket.exp_ms - now_ms);
+        let Some(r) = self.with_mailbox(deadline, |mb| mb.put(self.mono_ms(), put.ticket.n_g, put.addr, &put.blob, host, ticket_end, g1, g2)).await else { return no(m) };
+        match r {
+            Ok(()) => { m.mb_put_ok.fetch_add(1, Ordering::Relaxed); http::MB_PUT_OK.to_vec() }
+            Err(PutDeny::Full) => { m.mb_put_full.fetch_add(1, Ordering::Relaxed); http::MB_FULL.to_vec() }
+            Err(_) => no(m),
+        }
+    }
+
+    /// Runs `f` under the mailbox lock if the lock is had before `deadline`; otherwise `None` and the table is not touched (spec
+    /// B.5-4: whether the work is done depends on this and on nothing the table holds). The lock is never held across an await.
+    async fn with_mailbox<R>(&self, deadline: TInstant, f: impl FnOnce(&mut Mailbox) -> R) -> Option<R> {
+        let mut f = Some(f);
+        loop {
+            match self.try_mailbox(&mut f, deadline) {
+                Some(Some(r)) => return Some(r),
+                // the lock came free but the deadline is already past: do nothing, the same as a lock that never came (codex delta, M2)
+                Some(None) => { self.metrics.mb_late.fetch_add(1, Ordering::Relaxed); return None; }
+                None => {}
+            }
+            if TInstant::now() >= deadline { self.metrics.mb_late.fetch_add(1, Ordering::Relaxed); return None; }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+    /// The lock is taken and given back inside this plain function, so no guard can live across an await.
+    /// `None` = the lock is busy; `Some(None)` = had the lock but `deadline` is past (nothing was run); `Some(Some(r))` = ran.
+    fn try_mailbox<R, F: FnOnce(&mut Mailbox) -> R>(&self, f: &mut Option<F>, deadline: TInstant) -> Option<Option<R>> {
+        match self.mailbox.try_lock() {
+            Ok(mut g) => Some(if TInstant::now() >= deadline { None } else { Some((f.take().expect("run once"))(&mut g)) }),
+            Err(std::sync::TryLockError::Poisoned(p)) => Some(if TInstant::now() >= deadline { None } else { Some((f.take().expect("run once"))(&mut p.into_inner())) }),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+    /// For tests: hold the mailbox lock (a stand-in for a stalled holder).
+    #[doc(hidden)]
+    pub fn hold_mailbox_for_test(&self) -> std::sync::MutexGuard<'_, Mailbox> { self.mailbox.lock().unwrap() }
+
+    async fn mailbox_take(&self, body: &[u8], deadline: TInstant) -> Vec<u8> {
+        let m = &self.metrics;
+        if self.cfg.mailbox_max_entries == 0 { m.mb_take_no.fetch_add(1, Ordering::Relaxed); return http::MB_NO.to_vec(); }
+        let Ok(t) = p::parse_mb_take(body) else { m.mb_take_no.fetch_add(1, Ordering::Relaxed); return http::MB_NO.to_vec() };
+        // the time is read INSIDE the lock: a request that waited for the lock must judge expiry by the moment it holds it (codex PR round, M1)
+        let Some(r) = self.with_mailbox(deadline, |mb| mb.take(self.mono_ms(), &t.n_g, &t.addr)).await else { m.mb_take_no.fetch_add(1, Ordering::Relaxed); return http::MB_NO.to_vec() };
+        match r {
+            Take::Hit(blob) => { m.mb_take_ok.fetch_add(1, Ordering::Relaxed); http::mb_blob(&blob) }
+            _ => { m.mb_take_no.fetch_add(1, Ordering::Relaxed); http::MB_NO.to_vec() }
+        }
+    }
+
     fn lookup_waiting(&self, cid: &ConnId) -> Option<Arc<Mutex<HostInner>>> {
         let hid = *self.conns.lock().unwrap().get(cid)?;
         let h = self.hosts.lock().unwrap().get(&hid)?.clone();
@@ -236,8 +376,11 @@ impl Relay {
     pub fn render_metrics(&self) -> String {
         let m = &self.metrics;
         let g = |a: &AtomicU64| a.load(Ordering::Relaxed);
-        format!("relay_hosts {}\nrelay_pipes_open {}\nrelay_pipes_established_total {}\nrelay_a2_admitted_total {}\nrelay_a2_refused_total {}\nrelay_claims_failed_total {}\nrelay_preauth_refused_total {}\nrelay_upgrades_refused_total {}\nrelay_pipes_throttled_total {}\nrelay_verify_pool_refused_total {}\n",
-            self.host_count(), g(&m.pipes_open), g(&m.pipes_established), g(&m.a2_admitted), g(&m.a2_refused), g(&m.claims_failed), g(&m.preauth_refused), g(&m.upgrades_refused), g(&m.pipes_throttled), g(&m.verify_pool_refused))
+        let (mb_len, mb_mem_off) = { let mb = self.mailbox.lock().unwrap(); (mb.len(), mb.memory_off() as u8) };
+        format!("relay_hosts {}\nrelay_pipes_open {}\nrelay_pipes_established_total {}\nrelay_a2_admitted_total {}\nrelay_a2_refused_total {}\nrelay_claims_failed_total {}\nrelay_preauth_refused_total {}\nrelay_upgrades_refused_total {}\nrelay_pipes_throttled_total {}\nrelay_verify_pool_refused_total {}\nrelay_mailbox_entries {}\nrelay_mailbox_total{{op=\"put\",result=\"ok\"}} {}\nrelay_mailbox_total{{op=\"put\",result=\"no\"}} {}\nrelay_mailbox_total{{op=\"put\",result=\"rate\"}} {}\nrelay_mailbox_total{{op=\"put\",result=\"full\"}} {}\nrelay_mailbox_total{{op=\"take\",result=\"ok\"}} {}\nrelay_mailbox_total{{op=\"take\",result=\"no\"}} {}\nrelay_mailbox_total{{op=\"take\",result=\"rate\"}} {}\nrelay_mailbox_rejected_full {}\nrelay_mailbox_late_total {}\nrelay_mailbox_disabled{{reason=\"memory\"}} {}\nrelay_mailbox_disabled{{reason=\"config\"}} {}\n",
+            self.host_count(), g(&m.pipes_open), g(&m.pipes_established), g(&m.a2_admitted), g(&m.a2_refused), g(&m.claims_failed), g(&m.preauth_refused), g(&m.upgrades_refused), g(&m.pipes_throttled), g(&m.verify_pool_refused),
+            mb_len, g(&m.mb_put_ok), g(&m.mb_put_no), g(&m.mb_put_rate), g(&m.mb_put_full), g(&m.mb_take_ok), g(&m.mb_take_no), g(&m.mb_take_rate), g(&m.mb_put_full), g(&m.mb_late),
+            mb_mem_off, (self.cfg.mailbox_max_entries == 0) as u8)
     }
 
     // ---- host control door ---------------------------------------------------------------------------

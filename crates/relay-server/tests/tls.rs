@@ -200,3 +200,19 @@ async fn an_absurd_connection_cap_given_to_the_library_is_clamped_not_a_panic() 
     assert!(String::from_utf8_lossy(&out).starts_with("HTTP/1.1 200"), "the accept loop died: {}", String::from_utf8_lossy(&out));
     assert!(!h.is_finished());
 }
+
+/// Spec 1.9 B.5-6: a mailbox request whose body was read in full ends with `close_notify`, then FIN. The rustls client turns a
+/// close without `close_notify` into an error, so `read_to_end` returning Ok is the check.
+#[tokio::test]
+async fn a_mailbox_answer_over_tls_ends_with_close_notify() {
+    let (c, k, der) = cert();
+    let addr = start_tls(&c, &k, |cfg| cfg.refusal_delay = Duration::from_millis(50)).await;
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut s = connector(der).connect(ServerName::try_from("relay.test").unwrap(), tcp).await.unwrap();
+    let body = p::mb_take_body(&[1; 16], &[2; 16]);
+    s.write_all(format!("POST /r/v1/mb/take HTTP/1.1\r\nHost: relay.test\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes()).await.unwrap();
+    s.write_all(&body).await.unwrap();
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out)).await.expect("answered").expect("closed with close_notify, not cut");
+    assert_eq!(String::from_utf8_lossy(&out), "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+}

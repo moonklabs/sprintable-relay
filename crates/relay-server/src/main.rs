@@ -29,7 +29,11 @@ async fn main() {
         (None, None) => None,
         _ => die("RELAY_TLS_CERT and RELAY_TLS_KEY must be set together".into()),
     };
-    let cfg = Config::new(relay_proto::aud_hash(&canonical));
+    let mut cfg = Config::new(relay_proto::aud_hash(&canonical));
+    // mailbox table size (spec §1.9): 0 turns the mailbox off, more than 65536 is a mistake
+    if let Some(v) = env("RELAY_MAILBOX_MAX_ENTRIES") {
+        cfg.mailbox_max_entries = v.parse().ok().filter(|n| *n <= relay_core::mailbox::MAX_ENTRIES_LIMIT).unwrap_or_else(|| die("RELAY_MAILBOX_MAX_ENTRIES must be a number from 0 to 8192".into()));
+    }
     let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
     let relay = Relay::new(cfg, wall);
     let l = tokio::net::TcpListener::bind(&listen).await.unwrap_or_else(|e| die(format!("bind {listen}: {e}")));
