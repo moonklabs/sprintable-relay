@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 fn relay() -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_relay"));
-    c.env_clear().env("RELAY_LISTEN", "127.0.0.1:0").env("RELAY_ADMIN_ADDR", "127.0.0.1:0").stdout(Stdio::null()).stderr(Stdio::piped());
+    c.env_clear().env("RELAY_LISTEN_ADDR", "127.0.0.1:0").env("RELAY_ADMIN_ADDR", "127.0.0.1:0").stdout(Stdio::null()).stderr(Stdio::piped());
     c
 }
 
@@ -34,13 +34,26 @@ fn tmp(name: &str, body: &[u8]) -> std::path::PathBuf {
 #[test]
 fn a_missing_authority_stops_the_start() {
     let (code, err) = run(relay());
-    assert_eq!(code, Some(2)); assert!(err.contains("RELAY_AUTHORITY"), "{err}");
+    assert_eq!(code, Some(2)); assert!(err.contains("RELAY_PUBLIC_AUTHORITY"), "{err}");
+}
+
+/// Story 5250: the names of before (`RELAY_LISTEN`, `RELAY_AUTHORITY`) are not read; a setting under one of them must not be ignored
+/// without a word, so the start is refused and the message names the name to use (an empty value counts as set).
+#[test]
+fn the_old_setting_names_stop_the_start_and_the_message_names_the_new_one() {
+    for (old, new, val) in [("RELAY_LISTEN", "RELAY_LISTEN_ADDR", "127.0.0.1:0"), ("RELAY_AUTHORITY", "RELAY_PUBLIC_AUTHORITY", "wss://relay.example"),
+                            ("RELAY_LISTEN", "RELAY_LISTEN_ADDR", ""), ("RELAY_AUTHORITY", "RELAY_PUBLIC_AUTHORITY", "")] {
+        let mut c = relay(); c.env("RELAY_PUBLIC_AUTHORITY", "wss://relay.example").env(old, val);
+        let (code, err) = run(c);
+        assert_eq!(code, Some(2), "{old}={val:?}: {err}");
+        assert!(err.contains(&format!("{old} is not read any more: rename it to {new}")), "{old}={val:?}: {err}");
+    }
 }
 
 #[test]
 fn a_non_canonical_authority_stops_the_start() {
     for a in ["https://relay.example", "wss://relay.example:443", "wss://Relay.example", "wss://relay.example/"] {
-        let mut c = relay(); c.env("RELAY_AUTHORITY", a);
+        let mut c = relay(); c.env("RELAY_PUBLIC_AUTHORITY", a);
         let (code, err) = run(c);
         assert_eq!(code, Some(2), "{a}: {err}");
     }
@@ -49,7 +62,7 @@ fn a_non_canonical_authority_stops_the_start() {
 #[test]
 fn half_configured_tls_stops_the_start() {
     let cert = tmp("cert-only", b"x");
-    let mut c = relay(); c.env("RELAY_AUTHORITY", "wss://relay.example").env("RELAY_TLS_CERT", &cert);
+    let mut c = relay(); c.env("RELAY_PUBLIC_AUTHORITY", "wss://relay.example").env("RELAY_TLS_CERT", &cert);
     let (code, err) = run(c);
     assert_eq!(code, Some(2)); assert!(err.contains("together"), "{err}");
 }
@@ -59,7 +72,7 @@ fn a_bad_key_stops_the_start_and_is_not_echoed() {
     let ck = rcgen::generate_simple_self_signed(vec!["relay.example".to_string()]).unwrap();
     let cert = tmp("cert", ck.cert.pem().as_bytes());
     let key = tmp("key", b"-----BEGIN SECRETMARKER-12345 broken\n");
-    let mut c = relay(); c.env("RELAY_AUTHORITY", "wss://relay.example").env("RELAY_TLS_CERT", &cert).env("RELAY_TLS_KEY", &key);
+    let mut c = relay(); c.env("RELAY_PUBLIC_AUTHORITY", "wss://relay.example").env("RELAY_TLS_CERT", &cert).env("RELAY_TLS_KEY", &key);
     let (code, err) = run(c);
     assert_eq!(code, Some(2));
     assert!(err.contains("its contents are not shown"), "{err}");
@@ -70,7 +83,7 @@ fn a_bad_key_stops_the_start_and_is_not_echoed() {
 fn an_unreadable_env_value_is_not_taken_for_unset() {
     // both TLS variables hold invalid UTF-8: this must not start the relay in plain text
     let bad = std::ffi::OsStr::from_bytes(&[0xff, 0xfe, b'x']);
-    let mut c = relay(); c.env("RELAY_AUTHORITY", "wss://relay.example").env("RELAY_TLS_CERT", bad).env("RELAY_TLS_KEY", bad);
+    let mut c = relay(); c.env("RELAY_PUBLIC_AUTHORITY", "wss://relay.example").env("RELAY_TLS_CERT", bad).env("RELAY_TLS_KEY", bad);
     let (code, err) = run(c);
     assert_eq!(code, Some(2), "started instead of stopping: {err}"); assert!(err.contains("UTF-8"), "{err}");
 }
@@ -78,7 +91,7 @@ fn an_unreadable_env_value_is_not_taken_for_unset() {
 #[test]
 fn a_bad_connection_cap_stops_the_start() {
     for v in ["0", "-1", "many", "18446744073709551615", "2305843009213693952"] {
-        let mut c = relay(); c.env("RELAY_AUTHORITY", "wss://relay.example").env("RELAY_MAX_CONNS", v);
+        let mut c = relay(); c.env("RELAY_PUBLIC_AUTHORITY", "wss://relay.example").env("RELAY_MAX_CONNS", v);
         let (code, _) = run(c);
         assert_eq!(code, Some(2), "RELAY_MAX_CONNS={v}");
     }
@@ -86,7 +99,7 @@ fn a_bad_connection_cap_stops_the_start() {
 
 #[test]
 fn a_good_plain_configuration_starts_and_keeps_running() {
-    let mut c = relay(); c.env("RELAY_AUTHORITY", "wss://relay.example");
+    let mut c = relay(); c.env("RELAY_PUBLIC_AUTHORITY", "wss://relay.example");
     let (code, _) = run(c);
     assert_eq!(code, None, "a valid configuration must keep running");
 }
@@ -105,7 +118,7 @@ async fn a_valid_tls_configuration_serves_tls_and_not_plain_text() {
     let key = tmp("good-key", ck.key_pair.serialize_pem().as_bytes());
     // the relay binds port 0 itself and says which port it got: nothing is probed first, so no other process can take it
     let mut c = relay();
-    c.env("RELAY_AUTHORITY", "wss://relay.example").env("RELAY_TLS_CERT", &cert).env("RELAY_TLS_KEY", &key);
+    c.env("RELAY_PUBLIC_AUTHORITY", "wss://relay.example").env("RELAY_TLS_CERT", &cert).env("RELAY_TLS_KEY", &key);
     let mut child = Kill(c.spawn().unwrap());
     let port = {
         use std::io::BufRead;
@@ -146,14 +159,14 @@ async fn a_valid_tls_configuration_serves_tls_and_not_plain_text() {
 
 #[test]
 fn an_admin_address_that_is_not_loopback_needs_a_token() {
-    let mut c = relay(); c.env("RELAY_AUTHORITY", "wss://relay.example").env("RELAY_ADMIN_ADDR", "0.0.0.0:0");
+    let mut c = relay(); c.env("RELAY_PUBLIC_AUTHORITY", "wss://relay.example").env("RELAY_ADMIN_ADDR", "0.0.0.0:0");
     let (code, err) = run(c);
     assert_eq!(code, Some(2), "{err}"); assert!(err.contains("RELAY_ADMIN_TOKEN"), "{err}");
 }
 
 #[test]
 fn a_public_relay_stops_the_start_unless_every_condition_holds() {
-    let good = [("RELAY_AUTHORITY", "wss://relay.example"), ("RELAY_PUBLIC", "1"), ("RELAY_REGISTER_POW_BITS", "12"), ("RELAY_ADMIN_TOKEN", "0123456789abcdef0123"), ("RELAY_MAX_HOSTS", "4000")];
+    let good = [("RELAY_PUBLIC_AUTHORITY", "wss://relay.example"), ("RELAY_PUBLIC", "1"), ("RELAY_REGISTER_POW_BITS", "12"), ("RELAY_ADMIN_TOKEN", "0123456789abcdef0123"), ("RELAY_MAX_HOSTS", "4000")];
     for (name, bad_value) in [("RELAY_REGISTER_POW_BITS", None), ("RELAY_REGISTER_POW_BITS", Some("0")), ("RELAY_REGISTER_POW_BITS", Some("41")), ("RELAY_ADMIN_TOKEN", None), ("RELAY_ADMIN_TOKEN", Some("short")), ("RELAY_MAX_HOSTS", None), ("RELAY_MAX_HOSTS", Some("0"))] {
         let mut c = relay();
         for (k, v) in good { if k != name { c.env(k, v); } }
@@ -162,17 +175,17 @@ fn a_public_relay_stops_the_start_unless_every_condition_holds() {
         assert_eq!(code, Some(2), "{name}={bad_value:?} started instead of stopping: {err}"); assert!(err.contains(name), "{name}={bad_value:?}: {err}");
     }
     // a plain listener on an address that is not loopback (no TLS in this process)
-    let mut c = relay(); for (k, v) in good { c.env(k, v); } c.env("RELAY_LISTEN", "0.0.0.0:0");
+    let mut c = relay(); for (k, v) in good { c.env(k, v); } c.env("RELAY_LISTEN_ADDR", "0.0.0.0:0");
     let (code, err) = run(c);
     assert_eq!(code, Some(2), "{err}"); assert!(err.contains("TLS"), "{err}");
     // a listener that is not loopback must answer RELAY_PUBLIC (0 or 1): not said = refused, whatever else is set; RELAY_PUBLIC=0 starts (private network)
     for listen in ["0.0.0.0:0", "[::]:0"] {
-        let mut c = relay(); c.env("RELAY_AUTHORITY", "wss://relay.example").env("RELAY_LISTEN", listen);
+        let mut c = relay(); c.env("RELAY_PUBLIC_AUTHORITY", "wss://relay.example").env("RELAY_LISTEN_ADDR", listen);
         let (code, err) = run(c);
         assert_eq!(code, Some(2), "{listen}: {err}"); assert!(err.contains("RELAY_PUBLIC"), "{listen}: {err}");
     }
     // RELAY_PUBLIC is 0 or 1
-    let mut c = relay(); c.env("RELAY_AUTHORITY", "wss://relay.example").env("RELAY_PUBLIC", "yes");
+    let mut c = relay(); c.env("RELAY_PUBLIC_AUTHORITY", "wss://relay.example").env("RELAY_PUBLIC", "yes");
     let (code, err) = run(c);
     assert_eq!(code, Some(2), "{err}"); assert!(err.contains("RELAY_PUBLIC"), "{err}");
 }
@@ -205,7 +218,7 @@ async fn http_get(port: u16, path: &str, auth: Option<&str>) -> String {
 
 #[tokio::test]
 async fn the_shipped_binary_serves_ready_and_metrics_on_the_admin_address_only() {
-    let mut c = relay(); c.env("RELAY_AUTHORITY", "wss://relay.example");
+    let mut c = relay(); c.env("RELAY_PUBLIC_AUTHORITY", "wss://relay.example");
     let (_child, public, admin) = start_proc(c);
     assert_ne!(public, admin);
     // public address: /health only; the numbers and readiness are a 404 there (also with a query or a slash)
@@ -226,7 +239,7 @@ async fn the_shipped_binary_serves_ready_and_metrics_on_the_admin_address_only()
 #[tokio::test]
 async fn a_configured_admin_token_is_asked_on_every_admin_path() {
     let tok = "0123456789abcdef0123";
-    let mut c = relay(); c.env("RELAY_AUTHORITY", "wss://relay.example").env("RELAY_ADMIN_TOKEN", tok);
+    let mut c = relay(); c.env("RELAY_PUBLIC_AUTHORITY", "wss://relay.example").env("RELAY_ADMIN_TOKEN", tok);
     let (_child, _public, admin) = start_proc(c);
     for path in ["/metrics", "/ready", "/health", "/nope"] {
         assert!(http_get(admin, path, None).await.starts_with("HTTP/1.1 401"), "{path} without a token");
@@ -242,7 +255,7 @@ async fn a_configured_admin_token_is_asked_on_every_admin_path() {
 async fn a_public_start_asks_hosts_for_the_configured_proof_of_work() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut c = relay(); // loopback plain listener is allowed even with RELAY_PUBLIC=1 (development)
-    c.env("RELAY_AUTHORITY", "wss://relay.example").env("RELAY_PUBLIC", "1").env("RELAY_REGISTER_POW_BITS", "13").env("RELAY_ADMIN_TOKEN", "0123456789abcdef0123").env("RELAY_MAX_HOSTS", "4000");
+    c.env("RELAY_PUBLIC_AUTHORITY", "wss://relay.example").env("RELAY_PUBLIC", "1").env("RELAY_REGISTER_POW_BITS", "13").env("RELAY_ADMIN_TOKEN", "0123456789abcdef0123").env("RELAY_MAX_HOSTS", "4000");
     let (_child, public, _admin) = start_proc(c);
     let mut s = tokio::net::TcpStream::connect(("127.0.0.1", public)).await.unwrap();
     s.write_all(b"GET /r/v1/host HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").await.unwrap();
@@ -278,7 +291,7 @@ async fn register_answer(port: u16, tag: &str) -> (u8, HostWs) {
 
 #[tokio::test]
 async fn the_configured_host_cap_is_the_one_the_relay_enforces() {
-    let mut c = relay(); c.env("RELAY_AUTHORITY", "wss://relay.example").env("RELAY_MAX_HOSTS", "1");
+    let mut c = relay(); c.env("RELAY_PUBLIC_AUTHORITY", "wss://relay.example").env("RELAY_MAX_HOSTS", "1");
     let (_child, public, _admin) = start_proc(c);
     let (first, _held) = register_answer(public, "one").await;
     assert_eq!(first, 3, "the first host is accepted");

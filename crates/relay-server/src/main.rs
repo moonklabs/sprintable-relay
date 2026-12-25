@@ -15,10 +15,14 @@ fn env(name: &str) -> Option<String> {
 
 #[tokio::main]
 async fn main() {
-    let listen = env("RELAY_LISTEN").unwrap_or_else(|| "127.0.0.1:8080".into());
-    let authority = env("RELAY_AUTHORITY").unwrap_or_else(|| die("RELAY_AUTHORITY (e.g. wss://relay.example.org) is required".into()));
-    let canonical = relay_proto::normalize_authority(&authority).unwrap_or_else(|e| die(format!("RELAY_AUTHORITY: {e:?}")));
-    if canonical != authority { die(format!("RELAY_AUTHORITY must already be in canonical form: {canonical}")); }
+    // the names of before story 5250: a setting under one of them would be ignored without a word, so the start is refused (even when it is empty)
+    for (old, new) in [("RELAY_LISTEN", "RELAY_LISTEN_ADDR"), ("RELAY_AUTHORITY", "RELAY_PUBLIC_AUTHORITY")] {
+        if std::env::var_os(old).is_some() { die(format!("{old} is not read any more: rename it to {new}")); }
+    }
+    let listen = env("RELAY_LISTEN_ADDR").unwrap_or_else(|| "127.0.0.1:8080".into());
+    let authority = env("RELAY_PUBLIC_AUTHORITY").unwrap_or_else(|| die("RELAY_PUBLIC_AUTHORITY (e.g. wss://relay.example.org) is required".into()));
+    let canonical = relay_proto::normalize_authority(&authority).unwrap_or_else(|e| die(format!("RELAY_PUBLIC_AUTHORITY: {e:?}")));
+    if canonical != authority { die(format!("RELAY_PUBLIC_AUTHORITY must already be in canonical form: {canonical}")); }
     let max_conns: usize = match env("RELAY_MAX_CONNS") { None => 20_000, Some(v) => v.parse().ok().filter(|n| (1..=tokio::sync::Semaphore::MAX_PERMITS).contains(n)).unwrap_or_else(|| die(format!("RELAY_MAX_CONNS must be a number from 1 to {}", tokio::sync::Semaphore::MAX_PERMITS))) };
     let acceptor = match (env("RELAY_TLS_CERT"), env("RELAY_TLS_KEY")) {
         (Some(c), Some(k)) => {
