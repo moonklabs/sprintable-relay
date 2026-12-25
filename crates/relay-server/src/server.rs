@@ -142,8 +142,13 @@ impl Drop for PreGuard { fn drop(&mut self) { self.release(); } }
 
 fn rand(b: &mut [u8]) { getrandom::fill(b).expect("os randomness"); }
 
+/// The library's default read and write buffers are 128 KiB per connection each (measured, story 5243 AC6: 141 KB of memory per registered host and 273 KB
+/// per pipe with the defaults, so a 128 MiB container held about 900 hosts and not the 100 000 `max_hosts` allows). A message is at most `MAX_MESSAGE` bytes and the
+/// pipe is rate limited to 2 MiB/s, so a small buffer costs a few more reads, not throughput that anyone has.
+pub const WS_BUFFER: usize = 8 * 1024;
+
 pub(crate) fn ws_config() -> WebSocketConfig {
-    WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE))
+    WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE)).read_buffer_size(WS_BUFFER).write_buffer_size(WS_BUFFER)
 }
 
 fn hex32(s: &str) -> Option<[u8; 32]> { let v = hex::decode(s).ok()?; v.try_into().ok() }
@@ -233,8 +238,6 @@ impl Relay {
         if kind == 9 {
             let resp = match path.as_str() {
                 "/health" => http::ok_text("ok\n", "text/plain"),
-                "/ready" => http::ok_text("ready\n", "text/plain"),
-                "/metrics" => http::ok_text(&self.render_metrics(), "text/plain; version=0.0.4"),
                 _ => http::NOT_FOUND.to_vec(),
             };
             let _ = io.write_all(&resp).await; let _ = io.shutdown().await; return;

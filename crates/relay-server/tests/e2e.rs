@@ -16,14 +16,16 @@ const AUTH: &str = "wss://relay.test";
 
 fn key(tag: &str) -> SigningKey { SigningKey::from_slice(&p::sha256(&[b"e2e key / ", tag.as_bytes()])).unwrap() }
 
-async fn start(tune: impl FnOnce(&mut Config)) -> (Arc<Relay>, SocketAddr) {
+async fn start(tune: impl FnOnce(&mut Config)) -> (Arc<Relay>, SocketAddr) { start_on("127.0.0.1:0", tune).await }
+
+async fn start_on(bind: &str, tune: impl FnOnce(&mut Config)) -> (Arc<Relay>, SocketAddr) {
     let mut cfg = Config::new(p::aud_hash(AUTH));
     cfg.refusal_delay = Duration::from_millis(200); cfg.half_open = Duration::from_millis(600); cfg.a2_wait = Duration::from_millis(800);
     cfg.claim_wait = Duration::from_millis(800); cfg.c2_wait = Duration::from_millis(800); cfg.c8_wait = Duration::from_millis(800);
     tune(&mut cfg);
     let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
     let relay = Relay::new(cfg, wall);
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let l = tokio::net::TcpListener::bind(bind).await.unwrap();
     let addr = l.local_addr().unwrap();
     let r = relay.clone();
     tokio::spawn(async move { loop { let (s, peer) = l.accept().await.unwrap(); let r = r.clone(); tokio::spawn(async move { r.handle(Box::new(s), peer.ip()).await }); } });
@@ -271,9 +273,9 @@ async fn a_new_control_connection_replaces_the_old_one_and_closes_its_pipes() {
 }
 
 #[tokio::test]
-async fn health_ready_metrics_and_unknown_paths() {
+async fn health_answers_and_ready_metrics_and_unknown_paths_are_404_on_the_public_listener() {
     let (_r, addr) = start(|_| {}).await;
-    for (path, want) in [("/health", "200"), ("/ready", "200"), ("/metrics", "200"), ("/nope", "404"), ("/r/v1/host", "404")] {
+    for (path, want) in [("/health", "200"), ("/ready", "404"), ("/metrics", "404"), ("/nope", "404"), ("/r/v1/host", "404")] {
         let mut s = TcpStream::connect(addr).await.unwrap();
         s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes()).await.unwrap();
         let mut out = Vec::new(); let _ = tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut out)).await;
@@ -975,4 +977,190 @@ async fn a_frame_sent_while_the_signature_is_out_is_not_lost_and_ends_the_socket
     wait_permits_back(&r, 1).await;
     let end = tokio::time::Instant::now() + Duration::from_secs(5);
     while r.host_count() != 0 { assert!(tokio::time::Instant::now() < end, "the registration must go with the socket"); tokio::time::sleep(Duration::from_millis(20)).await; }
+}
+
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Story 5243 AC1: what a device that was cut on the phone (its app key hash is in the host's revocation list) can still do at
+// the relay, in three situations: the host's control connection is open / closed / the relay was restarted. One test per
+// situation; each prints one line per thing it measured (`CUT <situation> | <thing> | <result>`) and pins the result.
+
+/// the app side of a connect attempt: `true` = the relay kept it (admitted), `false` = refused (no upgrade, or closed within the floor)
+async fn attempt(addr: SocketAddr, host_sk: &SigningKey, app_tag: &str) -> (bool, Option<Cli>) {
+    let sk_app = key(app_tag);
+    let pub_a = p::pub_raw(&sk_app);
+    let akh = p::app_key_hash(&pub_a);
+    let aud = p::aud_hash(AUTH);
+    let host_id = p::host_id(&p::pub_raw(host_sk));
+    let Ok(mut ws) = connect(addr, &format!("/r/v1/a/{}", hex::encode(host_id))).await else { return (false, None) };
+    let Some(a1) = next_bin(&mut ws).await else { return (false, None) };
+    let nonce: [u8; 32] = a1[2..34].try_into().unwrap();
+    let now = u64::from_be_bytes(a1[34..42].try_into().unwrap());
+    let tb = p::make_token(host_sk, &akh, now - 1000, now - 1000 + 7_200_000, &aud).encode();
+    let sig = p::sign_low_s(&sk_app, &p::app_sign_input(&aud, &nonce, &tb, &host_id));
+    if ws.send(Message::binary(p::a2(&tb, &pub_a, &sig))).await.is_err() { return (false, None); }
+    // a refusal is a uniform close at the 200 ms floor; a kept connection stays open until the half-open timer (600 ms in these tests)
+    if closes_within(&mut ws, Duration::from_millis(450)).await.is_some() { (false, None) } else { (true, Some(ws)) }
+}
+
+/// register a host whose revocation list (`cut`) is sent whole right after READY-less registration, the way the real host does on every
+/// registration (desktop-host control-session.ts: C8 SYNC with the count, then one C6 per row). `hold_last` withholds the last C6.
+async fn register_with_list(addr: SocketAddr, tag: &str, cut: &[[u8; 32]], hold_last: bool) -> (HostCtl, Vec<Vec<u8>>) {
+    let sk = key(tag);
+    let mut ws = connect(addr, "/r/v1/host").await.unwrap();
+    let c1 = next_bin(&mut ws).await.unwrap();
+    let nonce: [u8; 32] = c1[2..34].try_into().unwrap();
+    let relay_ms = u64::from_be_bytes(c1[34..42].try_into().unwrap());
+    let pub_h = p::pub_raw(&sk);
+    let aud = p::aud_hash(AUTH);
+    let sig = p::sign_low_s(&sk, &p::reg_sign_input(&aud, &nonce, &pub_h, relay_ms));
+    ws.send(Message::binary(p::c2(&pub_h, &sig, 0))).await.unwrap();
+    let c3 = next_bin(&mut ws).await.unwrap(); assert_eq!(c3[0], 3);
+    ws.send(Message::binary(p::c8(cut.len() as u16))).await.unwrap();
+    let mut held = Vec::new();
+    for (i, k) in cut.iter().enumerate() {
+        let frame = p::c6(k, relay_ms + 3_600_000);
+        if hold_last && i + 1 == cut.len() { held.push(frame); } else { ws.send(Message::binary(frame)).await.unwrap(); }
+    }
+    if !hold_last { assert_eq!(next_bin(&mut ws).await.unwrap(), p::c9()); }
+    (HostCtl { ws, sk, relay_ms }, held)
+}
+
+async fn http_post(addr: SocketAddr, path: &str, body: &[u8]) -> u16 {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(format!("POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes()).await.unwrap();
+    s.write_all(body).await.unwrap();
+    let mut all = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut all)).await;
+    String::from_utf8_lossy(&all).split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0)
+}
+/// mailbox put with a ticket of this host; `true` = 204
+async fn mb_put(relay: &Arc<Relay>, addr: SocketAddr, host_sk: &SigningKey, n: u8) -> bool {
+    let (a, blob) = ([n; 16], b"sealed".to_vec());
+    let t = p::make_mb_ticket(host_sk, &[n; 16], &a, &blob, relay.now_ms() + 60_000, &p::aud_hash(AUTH));
+    http_post(addr, "/r/v1/mb/put", &p::mb_put_body(&a, &t, &blob)).await == 204
+}
+/// mailbox take by n_g + address (no app key anywhere in the request); `true` = the blob came back (200)
+async fn mb_take(addr: SocketAddr, n: u8) -> bool { http_post(addr, "/r/v1/mb/take", &p::mb_take_body(&[n; 16], &[n; 16])).await == 200 }
+
+fn row(situation: &str, what: &str, result: &str) { println!("CUT {situation} | {what} | {result}"); }
+fn yn(b: bool) -> &'static str { if b { "ALLOWED" } else { "refused" } }
+
+#[tokio::test]
+async fn cut_device_1_host_control_connection_open() {
+    let (r, addr) = start(|_| {}).await;
+    let mut host = register(addr, "h1").await;
+    // X (to be cut) and Y (kept) both hold an established pipe; Z is a third entry waiting for the host to claim it
+    let mut x = app_connect(addr, &host, "cut-x").await;
+    let c4x = next_bin(&mut host.ws).await.unwrap();
+    let mut xd = host_claim(addr, &host, &c4x).await;
+    xd.send(Message::binary(vec![1u8])).await.unwrap();
+    assert_eq!(next_bin(&mut x.ws).await.unwrap(), vec![1]);
+    let mut y = app_connect(addr, &host, "keep-y").await;
+    let c4y = next_bin(&mut host.ws).await.unwrap();
+    let mut yd = host_claim(addr, &host, &c4y).await;
+    let mut xw = app_connect(addr, &host, "cut-x").await; // X's second connection, still waiting for the host
+    let _c4xw = next_bin(&mut host.ws).await.unwrap();
+    let mb_before = mb_put(&r, addr, &host.sk, 1).await;
+    // ---- the phone cuts X: the host sends C6 for X's app key hash
+    host.ws.send(Message::binary(p::c6(&x.akh, host.relay_ms + 3_600_000))).await.unwrap();
+    let pipe_closed = closes_within(&mut x.ws, Duration::from_secs(2)).await.is_some() && closes_within(&mut xd, Duration::from_secs(2)).await.is_some();
+    let waiting_closed = closes_within(&mut xw.ws, Duration::from_secs(2)).await.is_some();
+    let (new_admitted, _w) = attempt(addr, &host.sk, "cut-x").await;
+    // a refused entry must not have asked the host to claim anything
+    let host_got_incoming = tokio::time::timeout(Duration::from_millis(300), host.ws.next()).await.is_ok();
+    yd.send(Message::binary(vec![5u8])).await.unwrap();
+    let y_pipe_alive = next_bin(&mut y.ws).await == Some(vec![5]);
+    let (y_new, _wy) = attempt(addr, &host.sk, "keep-y").await;
+    let mb_after_put = mb_put(&r, addr, &host.sk, 2).await;
+    let mb_take_ok = mb_take(addr, 1).await;
+    row("1 control open", "X's established pipe", if pipe_closed { "closed at once" } else { "STILL OPEN" });
+    row("1 control open", "X's connection waiting for the host", if waiting_closed { "closed at once" } else { "STILL OPEN" });
+    row("1 control open", "X new connection (token still valid for 2 h)", yn(new_admitted));
+    row("1 control open", "host asked to claim an X connection", yn(host_got_incoming));
+    row("1 control open", "Y (not cut) pipe / new connection", &format!("{} / {}", if y_pipe_alive { "alive" } else { "DEAD" }, yn(y_new)));
+    row("1 control open", "mailbox: put (host ticket) before / after the cut; take by n_g+addr", &format!("{} / {}; {}", yn(mb_before), yn(mb_after_put), yn(mb_take_ok)));
+    assert!(pipe_closed && waiting_closed && !new_admitted && !host_got_incoming && y_pipe_alive && y_new);
+    assert!(mb_before && mb_after_put && mb_take_ok, "the mailbox does not know app keys at all");
+}
+
+#[tokio::test]
+async fn cut_device_2_host_control_connection_closed() {
+    let (r, addr) = start(|_| {}).await;
+    let mut host = register(addr, "h1").await;
+    let mut x = app_connect(addr, &host, "cut-x").await;
+    let c4x = next_bin(&mut host.ws).await.unwrap();
+    let mut xd = host_claim(addr, &host, &c4x).await;
+    xd.send(Message::binary(vec![1u8])).await.unwrap();
+    assert_eq!(next_bin(&mut x.ws).await.unwrap(), vec![1]);
+    host.ws.send(Message::binary(p::c6(&x.akh, host.relay_ms + 3_600_000))).await.unwrap();
+    assert!(closes_within(&mut x.ws, Duration::from_secs(2)).await.is_some());
+    assert!(mb_put(&r, addr, &host.sk, 1).await);
+    let hsk = host.sk.clone();
+    let _ = host.ws.close(None).await; drop(host);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let (x_new, _a) = attempt(addr, &hsk, "cut-x").await;
+    let (y_new, _b) = attempt(addr, &hsk, "keep-y").await;
+    let put_now = mb_put(&r, addr, &hsk, 2).await;
+    let take_old = mb_take(addr, 1).await;
+    row("2 control closed", "X new connection", yn(x_new));
+    row("2 control closed", "Y (not cut) new connection", yn(y_new));
+    row("2 control closed", "mailbox put with this host's ticket / take of an entry put before", &format!("{} / {}", yn(put_now), yn(take_old)));
+    assert!(!x_new && !y_new, "with no open control connection nobody is let in");
+    assert!(!put_now, "the ticket's host is not registered any more");
+    assert!(take_old, "an entry that is already in the box is taken by n_g + address whatever the host does");
+}
+
+#[tokio::test]
+async fn cut_device_3_after_a_relay_restart() {
+    // the first relay: X is cut, then the relay goes away (a new Relay is the same as a restart: nothing is carried over in memory)
+    let cut_x = p::app_key_hash(&p::pub_raw(&key("cut-x")));
+    let (_r2, addr2) = start(|_| {}).await;
+    let hsk = key("h1");
+    // (a) the relay is up, the host has not come back yet
+    let (x_a, _a) = attempt(addr2, &hsk, "cut-x").await;
+    let (y_a, _b) = attempt(addr2, &hsk, "keep-y").await;
+    // (b) the host connects and has sent C8 but the last C6 is still on its way: control is not open yet
+    let (host_b, held) = register_with_list(addr2, "h1", &[cut_x], true).await;
+    let (x_b, _c) = attempt(addr2, &hsk, "cut-x").await;
+    let (y_b, _d) = attempt(addr2, &hsk, "keep-y").await;
+    // (c) the last C6 arrives: control opens with X revoked
+    let mut host_b = host_b;
+    host_b.ws.send(Message::binary(held[0].clone())).await.unwrap();
+    assert_eq!(next_bin(&mut host_b.ws).await.unwrap(), p::c9());
+    let (x_c, _e) = attempt(addr2, &hsk, "cut-x").await;
+    let (y_c, _f) = attempt(addr2, &hsk, "keep-y").await;
+    // (d) the host registers again but with an EMPTY list (a host that lost its list): the relay cannot know
+    drop(host_b);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let (_host_d, _) = register_with_list(addr2, "h1", &[], false).await;
+    let (x_d, _g) = attempt(addr2, &hsk, "cut-x").await;
+    row("3 after restart", "(a) host not back yet: X / Y", &format!("{} / {}", yn(x_a), yn(y_a)));
+    row("3 after restart", "(b) host registered, list half sent: X / Y", &format!("{} / {}", yn(x_b), yn(y_b)));
+    row("3 after restart", "(c) host sent the whole list: X / Y", &format!("{} / {}", yn(x_c), yn(y_c)));
+    row("3 after restart", "(d) host registered with an empty list: X", yn(x_d));
+    assert!(!x_a && !y_a && !x_b && !y_b, "closed until the whole list is in");
+    assert!(!x_c && y_c);
+    assert!(x_d, "the relay keeps no list of its own: it only knows what the host sent on this registration");
+}
+
+/// The relay reached over IPv6 (story 5243 AC4): a host registers, an app connects, the host claims, bytes go both ways, and the
+/// per-address limits see the IPv6 peer (one /64 = one limiter key; that grouping is unit-tested in relay-core's rate tests).
+#[tokio::test]
+async fn the_whole_path_works_over_ipv6() {
+    if tokio::net::TcpListener::bind("[::1]:0").await.is_err() { eprintln!("SKIP: no IPv6 loopback on this machine"); return; }
+    let (_r, addr) = start_on("[::1]:0", |_| {}).await;
+    assert!(addr.is_ipv6());
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+    let mut out = Vec::new(); let _ = tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut out)).await;
+    assert!(String::from_utf8_lossy(&out).starts_with("HTTP/1.1 200"));
+    let mut host = register(addr, "h6").await;
+    let mut app = app_connect(addr, &host, "a6").await;
+    let c4 = next_bin(&mut host.ws).await.unwrap();
+    let mut data = host_claim(addr, &host, &c4).await;
+    data.send(Message::binary(vec![6u8])).await.unwrap();
+    assert_eq!(next_bin(&mut app.ws).await.unwrap(), vec![6]);
+    app.ws.send(Message::binary(vec![7u8])).await.unwrap();
+    assert_eq!(next_bin(&mut data).await.unwrap(), vec![7]);
 }

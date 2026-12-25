@@ -30,7 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: image builds, runs non-root on a read-only filesystem, answers /ready
+      - name: image builds, runs non-root on a read-only filesystem, /health public and /ready /metrics on the admin port only
         run: ./ci/image_check.sh
       # The image that was just checked, as a file: dev deployment loads it (docker load) and pins the image id printed here.
       - name: save the checked image (linux/amd64) with its id and checksum

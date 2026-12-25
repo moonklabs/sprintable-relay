@@ -13,6 +13,27 @@ Status: protocol library and test vectors first; the server follows.
 
 License: AGPL-3.0-only (see `LICENSE`).
 
+## Running the server
+
+`relay` reads its settings from environment variables. A setting that is wrong or missing stops the start (exit code 2) before any socket is bound.
+
+| variable | default | meaning |
+|---|---|---|
+| `RELAY_AUTHORITY` | required | the canonical relay name, e.g. `wss://relay.example.org` |
+| `RELAY_LISTEN` | `127.0.0.1:8080` | the public listener |
+| `RELAY_TLS_CERT` · `RELAY_TLS_KEY` | none | TLS in this process (set together) |
+| `RELAY_MAX_CONNS` | 20000 | connections in flight |
+| `RELAY_MAILBOX_MAX_ENTRIES` | 2048 | mailbox table size, 0 to 8192 (0 = off) |
+| `RELAY_REGISTER_POW_BITS` | 0 | leading zero bits of proof of work a registering host must find, 0 to 40 |
+| `RELAY_MAX_HOSTS` | 100000 | registered hosts the table may hold; a registration beyond it is answered "full". **Set it to what the machine's memory holds**: measured about 20 KB of memory per registered host and about 31 KB more per open pipe (a 128 MiB container: roughly 5000 hosts) |
+| `RELAY_ADMIN_ADDR` | `127.0.0.1:9090` | where `/health`, `/ready` and `/metrics` are served; never the public listener's address |
+| `RELAY_ADMIN_TOKEN` | none | 16 to 256 printable characters, asked as `Authorization: Bearer <token>`; **required** when `RELAY_ADMIN_ADDR` is not loopback |
+| `RELAY_PUBLIC` | 0 | `1` = start only if: `RELAY_REGISTER_POW_BITS` is 1 to 40 · `RELAY_MAX_HOSTS` is set · `RELAY_ADMIN_TOKEN` is set · TLS is terminated in this process (or `RELAY_LISTEN` is a loopback address) |
+
+The public listener answers `/health` and the relay paths only; `/ready` and `/metrics` are on the admin address, so the numbers are not one URL
+away for whoever can reach the relay. The binary writes nothing to disk. Not yet checked at start under `RELAY_PUBLIC=1` (their settings are not built): the
+spec's memory budget setting, the token lifetime range, a trusted-proxy list and push settings.
+
 ## Test vector names (`relay-v1.json`)
 
 Field names avoid the words *key*, *token* and *secret* next to hex values so that secret scanners do not mistake
