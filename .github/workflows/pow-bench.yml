@@ -1,0 +1,19 @@
+name: pow-bench
+# A measurement: the cost of one registration proof of work on the GitHub-hosted runner (the slowest machine class we can reach from this repository; the Windows
+# runner is registered to the app repository only, so that measurement lives there). It runs on a pull request that changes the script or this file and touches no
+# secret, no network and nothing of the repository except tools/pow_bench.mjs and relay-v1.json (see the header of the script).
+on:
+  pull_request:
+    paths: [tools/pow_bench.mjs, .github/workflows/pow-bench.yml]
+permissions:
+  contents: read
+jobs:
+  ubuntu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: '22' }
+      - run: node tools/pow_bench.mjs
