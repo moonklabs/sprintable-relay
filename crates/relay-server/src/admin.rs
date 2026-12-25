@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
@@ -14,6 +14,8 @@ use crate::{http, server::Relay};
 /// admin requests handled at once (an operator and a scraper: this is not a door for the public)
 pub const ADMIN_MAX_CONNS: usize = 16;
 const ADMIN_HEAD_WAIT: Duration = Duration::from_secs(5);
+/// writing the answer (and closing) ends at this time: an admin client that does not read it is dropped
+pub const ADMIN_WRITE_WAIT: Duration = Duration::from_secs(5);
 const UNAUTHORIZED: &[u8] = b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
 /// `true` when no token is configured (loopback only: `settings.rs` guarantees that) or the header carries exactly `Bearer <token>`.
@@ -48,9 +50,9 @@ pub async fn serve_admin(relay: Arc<Relay>, listener: TcpListener, token: Option
 }
 
 pub async fn handle_admin<S: AsyncRead + AsyncWrite + Unpin>(relay: &Relay, mut io: S, token: Option<&str>) {
-    let head = match http::read_head(&mut io, ADMIN_HEAD_WAIT).await { Ok(h) => h, Err(_) => { let _ = io.write_all(http::NOT_FOUND).await; return; } };
+    let head = match http::read_head(&mut io, ADMIN_HEAD_WAIT).await { Ok(h) => h, Err(_) => { http::send(&mut io, http::NOT_FOUND, false, ADMIN_WRITE_WAIT).await; return; } };
     // the token is asked before the path: an unauthorized caller learns nothing about which paths exist
-    if !authorized(token, head.authorization.as_deref()) { let _ = io.write_all(UNAUTHORIZED).await; let _ = io.shutdown().await; return; }
+    if !authorized(token, head.authorization.as_deref()) { http::send(&mut io, UNAUTHORIZED, true, ADMIN_WRITE_WAIT).await; return; }
     let path = head.path.split('?').next().unwrap_or("");
     let resp = if head.post || head.upgrade_ws { http::NOT_FOUND.to_vec() } else {
         match path {
@@ -60,5 +62,28 @@ pub async fn handle_admin<S: AsyncRead + AsyncWrite + Unpin>(relay: &Relay, mut 
             _ => http::NOT_FOUND.to_vec(),
         }
     };
-    let _ = io.write_all(&resp).await; let _ = io.shutdown().await;
+    http::send(&mut io, &resp, true, ADMIN_WRITE_WAIT).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Config;
+    use tokio::io::{duplex, AsyncWriteExt};
+
+    /// Story 5250: the admin answer has the same write deadline as the public door: a client that asks and never reads is dropped.
+    #[tokio::test(start_paused = true)]
+    async fn an_admin_client_that_never_reads_is_dropped_at_the_write_deadline() {
+        for req in ["GET /health HTTP/1.1\r\nHost: x\r\n\r\n", "GET /health HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer wrong\r\n\r\n"] {
+            let relay = Relay::new(Config::new([0u8; 32]), 0);
+            let token = if req.contains("Authorization") { Some("right") } else { None };
+            let (mut client, server) = duplex(8);
+            let h = tokio::spawn(async move { handle_admin(&relay, server, token).await });
+            client.write_all(req.as_bytes()).await.unwrap(); // and never reads
+            let t0 = tokio::time::Instant::now();
+            tokio::time::timeout(Duration::from_secs(60), h).await.expect("the unread admin answer held the connection").unwrap();
+            let took = t0.elapsed();
+            assert!(took >= ADMIN_WRITE_WAIT && took < ADMIN_WRITE_WAIT + Duration::from_secs(1), "{took:?}");
+        }
+    }
 }

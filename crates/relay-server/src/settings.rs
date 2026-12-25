@@ -42,7 +42,7 @@ pub fn parse_ops(get: &dyn Fn(&str) -> Option<String>, listen: &str, tls: bool) 
     let admin_addr: SocketAddr = admin_raw.parse().map_err(|_| "RELAY_ADMIN_ADDR must be an IP address and a port, e.g. 127.0.0.1:9090".to_string())?;
     if let Ok(l) = listen.parse::<SocketAddr>() {
         if l.port() != 0 && l.port() == admin_addr.port() && (l.ip() == admin_addr.ip() || l.ip().is_unspecified() || admin_addr.ip().is_unspecified()) {
-            return Err("RELAY_ADMIN_ADDR must not be the same address as RELAY_LISTEN: /ready and /metrics are not served on the public listener".into());
+            return Err("RELAY_ADMIN_ADDR must not be the same address as RELAY_LISTEN_ADDR: /ready and /metrics are not served on the public listener".into());
         }
     }
     let admin_token = match get("RELAY_ADMIN_TOKEN") {
@@ -60,16 +60,16 @@ pub fn parse_ops(get: &dyn Fn(&str) -> Option<String>, listen: &str, tls: bool) 
     let public = match get("RELAY_PUBLIC").as_deref() {
         Some("0") => false,
         Some("1") => true,
-        // not said: a loopback listener is development; anything else must say which it is (so a bare `RELAY_LISTEN=0.0.0.0:…` never starts as a public relay without the public checks)
+        // not said: a loopback listener is development; anything else must say which it is (so a bare `RELAY_LISTEN_ADDR=0.0.0.0:…` never starts as a public relay without the public checks)
         None if is_loopback(listen) => false,
-        None => return Err("RELAY_LISTEN is not a loopback address and RELAY_PUBLIC is not set: set RELAY_PUBLIC=1 (the public checks) or RELAY_PUBLIC=0 (a private network or development)".into()),
+        None => return Err("RELAY_LISTEN_ADDR is not a loopback address and RELAY_PUBLIC is not set: set RELAY_PUBLIC=1 (the public checks) or RELAY_PUBLIC=0 (a private network or development)".into()),
         Some(_) => return Err("RELAY_PUBLIC must be 0 or 1".into()),
     };
     if public {
         if pow_bits == 0 { return Err("RELAY_PUBLIC=1 needs RELAY_REGISTER_POW_BITS from 1 to 40 (a public relay does not start with no registration proof of work)".into()); }
         if admin_token.is_none() { return Err("RELAY_PUBLIC=1 needs RELAY_ADMIN_TOKEN".into()); }
         if max_hosts.is_none() { return Err("RELAY_PUBLIC=1 needs RELAY_MAX_HOSTS (a number the memory of this machine can hold: about 20 KB per host)".into()); }
-        if !tls && !is_loopback(listen) { return Err("RELAY_PUBLIC=1 needs TLS in this process (RELAY_TLS_CERT and RELAY_TLS_KEY) unless RELAY_LISTEN is a loopback address".into()); }
+        if !tls && !is_loopback(listen) { return Err("RELAY_PUBLIC=1 needs TLS in this process (RELAY_TLS_CERT and RELAY_TLS_KEY) unless RELAY_LISTEN_ADDR is a loopback address".into()); }
     }
     Ok(Ops { admin_addr, admin_token, pow_bits, max_hosts, public })
 }

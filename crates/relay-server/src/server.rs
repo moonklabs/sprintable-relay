@@ -12,7 +12,7 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 use tokio::time::Instant as TInstant;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
@@ -61,6 +61,8 @@ pub struct Config {
     /// per address per minute (spec §2): puts and takes; a request over the limit is answered 429 before the table is read
     pub mailbox_puts_per_min: usize,
     pub mailbox_takes_per_min: usize,
+    /// writing one HTTP answer (and closing after it) ends at this time: a client that does not read it is dropped, the slot comes back
+    pub write_wait: Duration,
     /// reading the body of a mailbox request ends at this time
     pub mailbox_body_wait: Duration,
     /// requests handled at once (bodies are <= 1197 bytes: this bounds the buffers)
@@ -80,7 +82,7 @@ impl Config {
             claim_wait: Duration::from_secs(5), refusal_delay: Duration::from_millis(300), half_open: Duration::from_secs(15),
             idle: Duration::from_secs(60), control_liveness: Duration::from_secs(3600), max_pipe_life: Duration::from_secs(24 * 3600), preauth: PreLimits::default(), upgrades_per_min: 60, upgrade_table_keys: 200_000, tick: Duration::from_secs(1), pipe_rate_bytes_per_s: 2 * 1024 * 1024, pipe_burst_bytes: 8 * 1024 * 1024,
             verify_pool: std::thread::available_parallelism().map_or(2, |n| n.get()), mailbox_max_entries: 2048, mailbox_puts_per_min: 6, mailbox_takes_per_min: 20,
-            mailbox_body_wait: Duration::from_secs(5), mailbox_inflight: 64, mailbox_block_shares: None, mailbox_per_host_live: None, c2_verify_gate: None }
+            write_wait: Duration::from_secs(5), mailbox_body_wait: Duration::from_secs(5), mailbox_inflight: 64, mailbox_block_shares: None, mailbox_per_host_live: None, c2_verify_gate: None }
     }
 }
 
@@ -224,7 +226,7 @@ impl Relay {
     /// deadline after the handshake).
     pub async fn handle_within(self: Arc<Self>, mut io: Box<dyn Io>, ip: IpAddr, head_budget: Duration) {
         self.ensure_housekeeping();
-        let head = match http::read_head(&mut io, head_budget).await { Ok(h) => h, Err(_) => { let _ = io.write_all(http::NOT_FOUND).await; return; } };
+        let head = match http::read_head(&mut io, head_budget).await { Ok(h) => h, Err(_) => { http::send(&mut io, http::NOT_FOUND, false, self.cfg.write_wait).await; return; } };
         self.route(io, head, ip).await;
     }
 
@@ -240,23 +242,23 @@ impl Relay {
                 "/health" => http::ok_text("ok\n", "text/plain"),
                 _ => http::NOT_FOUND.to_vec(),
             };
-            let _ = io.write_all(&resp).await; let _ = io.shutdown().await; return;
+            http::send(&mut io, &resp, true, self.cfg.write_wait).await; return;
         }
-        if !head.upgrade_ws { let _ = io.write_all(http::NOT_FOUND).await; return; }
+        if !head.upgrade_ws { http::send(&mut io, http::NOT_FOUND, false, self.cfg.write_wait).await; return; }
         // the host data door accepts the upgrade only for a conn_id we issued and that is still waiting (spec §1.4)
         let host_conn = if kind == 2 {
             let cid = hex16(path.strip_prefix("/r/v1/h/").unwrap()).unwrap();
-            match self.lookup_waiting(&cid) { Some(h) => Some((cid, h)), None => { let _ = io.write_all(http::NOT_FOUND).await; return; } }
+            match self.lookup_waiting(&cid) { Some(h) => Some((cid, h)), None => { http::send(&mut io, http::NOT_FOUND, false, self.cfg.write_wait).await; return; } }
         } else { None };
         // per-IP upgrades per minute (IPv4 exact, IPv6 by /64)
         let (ukey, g1, g2) = ip_keys(ip);
-        if !self.upgrades.lock().unwrap().allow(&ukey, g1, g2, self.mono_ms()) { self.metrics.upgrades_refused.fetch_add(1, Ordering::Relaxed); let _ = io.write_all(http::NOT_FOUND).await; return; }
+        if !self.upgrades.lock().unwrap().allow(&ukey, g1, g2, self.mono_ms()) { self.metrics.upgrades_refused.fetch_add(1, Ordering::Relaxed); http::send(&mut io, http::NOT_FOUND, false, self.cfg.write_wait).await; return; }
         let pk = match kind { 0 => PreKind::C2, 1 => PreKind::A2, _ => PreKind::HostDoor };
         let ticket = self.preauth.lock().unwrap().enter(pk, ip);
-        let Ok(ticket) = ticket else { self.metrics.preauth_refused.fetch_add(1, Ordering::Relaxed); let _ = io.write_all(http::NOT_FOUND).await; return; };
+        let Ok(ticket) = ticket else { self.metrics.preauth_refused.fetch_add(1, Ordering::Relaxed); http::send(&mut io, http::NOT_FOUND, false, self.cfg.write_wait).await; return; };
         let guard = PreGuard { relay: self.clone(), t: Some(ticket) };
         let accept = derive_accept_key(head.ws_key.as_ref().unwrap().as_bytes());
-        if io.write_all(&http::switching(&accept)).await.is_err() { return; }
+        if !http::send(&mut io, &http::switching(&accept), false, self.cfg.write_wait).await { return; }
         let ws = WebSocketStream::from_raw_socket(crate::conn::Metered::new(io), Role::Server, Some(ws_config())).await;
         match kind {
             0 => self.control_door(ws, ip, guard).await,
@@ -279,7 +281,7 @@ impl Relay {
         let permit = self.mb_inflight.clone().try_acquire_owned().ok();
         if !rate_ok || permit.is_none() {
             (if is_put { &m.mb_put_rate } else { &m.mb_take_rate }).fetch_add(1, Ordering::Relaxed);
-            let _ = io.write_all(http::MB_RATE).await; let _ = io.shutdown().await; return;
+            http::send(&mut io, http::MB_RATE, true, self.cfg.write_wait).await; return;
         }
         let head_done = TInstant::now();
         let want = match head.content_length { Some(n) if is_put && (p::MB_PUT_FIXED + 1..=p::MB_PUT_MAX).contains(&n) => Some(n), Some(n) if !is_put && n == p::MB_TAKE_LEN => Some(n), _ => None };
@@ -299,7 +301,7 @@ impl Relay {
         // one floor for every outcome: it ends `refusal_delay` after the request was complete, whatever the work took; an answer
         // that is already late leaves at once (it is not delayed further)
         if TInstant::now() < deadline { tokio::time::sleep_until(deadline).await; }
-        let _ = io.write_all(&answer).await; let _ = io.shutdown().await;
+        http::send(&mut io, &answer, true, self.cfg.write_wait).await;
     }
 
     /// Order (spec B.3): shape → time → registered host (cheap checks first), then the signature on the pool, then the atomic insert.
@@ -721,6 +723,50 @@ mod tests {
     use super::*;
     use futures_util::{SinkExt, StreamExt};
     use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
+
+    const WS_UPGRADE: &[u8] = b"GET /r/v1/host HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+
+    /// Story 5250: an HTTP answer is written within `write_wait` as a whole. A client that sends a request and then never reads (its
+    /// receive window stays full: a 8-byte pipe here) must be dropped at that deadline, for every kind of answer the door writes: the
+    /// plain answer with close, the 404 without close, the delayed mailbox answer, and the 101 of an upgrade.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_never_reads_the_answer_is_dropped_at_the_write_deadline() {
+        let requests: [(&str, &[u8]); 4] = [
+            ("health", b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n"),
+            ("not found", b"GET /nope HTTP/1.1\r\nHost: x\r\n\r\n"),
+            ("mailbox", b"POST /r/v1/mb/put HTTP/1.1\r\nHost: x\r\n\r\n"),
+            ("upgrade", WS_UPGRADE),
+        ];
+        for (what, req) in requests {
+            let mut cfg = Config::new([0u8; 32]);
+            cfg.write_wait = Duration::from_millis(700);
+            let wait = cfg.write_wait;
+            let relay = Relay::new(cfg, 0);
+            let (mut client, server) = duplex(8);
+            let r = relay.clone();
+            let h = tokio::spawn(async move { r.handle(Box::new(server), "127.0.0.1".parse().unwrap()).await });
+            client.write_all(req).await.unwrap(); // and from here on the client never reads
+            let t0 = tokio::time::Instant::now();
+            tokio::time::timeout(Duration::from_secs(60), h).await.unwrap_or_else(|_| panic!("{what}: the unread answer held the connection")).unwrap();
+            let took = t0.elapsed();
+            assert!(took >= wait, "{what}: the connection was dropped before the write deadline: {took:?}");
+            assert!(took < wait + Duration::from_secs(1), "{what}: dropped late ({took:?}), the write deadline was not what ended it");
+        }
+    }
+
+    /// The deadline is a bound, not a cut: a client that does read (slowly, a few bytes at a time) gets the whole answer.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_reads_the_answer_gets_all_of_it() {
+        let relay = Relay::new(Config::new([0u8; 32]), 0);
+        let (mut client, server) = duplex(8);
+        let r = relay.clone();
+        let h = tokio::spawn(async move { r.handle(Box::new(server), "127.0.0.1".parse().unwrap()).await });
+        client.write_all(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).await.unwrap();
+        h.await.unwrap();
+        assert_eq!(got, http::ok_text("ok\n", "text/plain"));
+    }
 
     #[tokio::test]
     async fn a_control_connection_stuck_in_a_ping_flush_is_dropped_within_the_limit() {

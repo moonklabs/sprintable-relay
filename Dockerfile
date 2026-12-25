@@ -3,7 +3,7 @@
 #
 #   docker build -t sprintable-relay .
 #   docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges -p 8080:8080 \
-#     -e RELAY_AUTHORITY=wss://relay.example.org sprintable-relay
+#     -e RELAY_PUBLIC_AUTHORITY=wss://relay.example.org sprintable-relay
 #
 # TLS is either terminated in front (plain listener, the default here) or by the relay itself: mount a certificate and a key
 # and set RELAY_TLS_CERT / RELAY_TLS_KEY. The public port answers /health only. /ready and /metrics are on the admin address
@@ -25,7 +25,7 @@ LABEL org.opencontainers.image.source="https://github.com/moonklabs/sprintable-r
       org.opencontainers.image.licenses="AGPL-3.0-only"
 COPY --from=build /src/target/release/relay /relay
 # inside a container the listener must not be bound to loopback only
-ENV RELAY_LISTEN=0.0.0.0:8080
+ENV RELAY_LISTEN_ADDR=0.0.0.0:8080
 EXPOSE 8080
 USER nonroot:nonroot
 ENTRYPOINT ["/relay"]

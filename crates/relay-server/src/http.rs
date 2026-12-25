@@ -3,7 +3,7 @@
 //! returns the declared length and the body bytes that arrived with the head; `read_body` reads the rest.
 
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const MB_PUT_PATH: &str = "/r/v1/mb/put";
 pub const MB_TAKE_PATH: &str = "/r/v1/mb/take";
@@ -60,6 +60,14 @@ pub async fn read_head<R: AsyncRead + Unpin>(r: &mut R, limit: Duration) -> Resu
             Err(_) => return Err(HeadError::Malformed),
         }
     }
+}
+
+/// Writes one HTTP answer (and, when `close`, shuts the write side) within `wait` as a whole. A client that stops reading
+/// (its receive window full) would otherwise hold the write, and with it the connection slot, for ever: past `wait` the write is
+/// dropped and `false` comes back, and the caller returns, which closes the connection. `true` = all of it was written.
+pub async fn send<W: AsyncWrite + Unpin>(w: &mut W, bytes: &[u8], close: bool, wait: Duration) -> bool {
+    let put = async { w.write_all(bytes).await?; if close { w.shutdown().await } else { Ok(()) } };
+    matches!(tokio::time::timeout(wait, put).await, Ok(Ok(())))
 }
 
 pub const NOT_FOUND: &[u8] = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
