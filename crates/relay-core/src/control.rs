@@ -91,6 +91,8 @@ pub struct ControlSession {
     snapshot: HashMap<[u8; 32], u64>,
     /// the installed revocation table (valid once `phase == Open`)
     table: HashMap<[u8; 32], u64>,
+    /// the relay time (ms) at which this host last had a revocation installed: a snapshot with at least one live row (at open) or a live C6. 0 = never.
+    last_revoked_ms: u64,
 }
 
 impl ControlSession {
@@ -98,7 +100,7 @@ impl ControlSession {
     pub fn new(aud: [u8; 32], nonce: [u8; 32], relay_ms: u64, pow_bits: u8, policy: Policy) -> (Self, Vec<u8>) {
         let c1 = p::c1(&nonce, relay_ms, pow_bits);
         (ControlSession { aud, nonce, relay_ms, socket_pow_bits: pow_bits, policy, phase: Phase::AwaitC2, host_id: None, pub_h: None,
-            expected: 0, snapshot: HashMap::new(), table: HashMap::new() }, c1)
+            expected: 0, snapshot: HashMap::new(), table: HashMap::new(), last_revoked_ms: 0 }, c1)
     }
     pub fn phase(&self) -> Phase { self.phase }
     pub fn host_id(&self) -> Option<[u8; 32]> { self.host_id }
@@ -107,6 +109,9 @@ impl ControlSession {
     /// is `app_key_hash` revoked right now (`now < until`)?
     pub fn is_revoked(&self, k: &[u8; 32], now_ms: u64) -> bool { self.table.get(k).map_or(false, |u| *u > now_ms) }
     pub fn revocation_count(&self) -> usize { self.table.len() }
+    /// Relay time (ms) of the last revocation this host installed (0 = none). A pairing token is bound to no device yet, so a revoked-key list cannot stop it: the host's
+    /// pairing tokens issued at or before this time are refused instead (story 5243).
+    pub fn last_revoked_ms(&self) -> u64 { self.last_revoked_ms }
 
     fn close(&mut self) -> Step { self.phase = Phase::Closed; Step::silent_close() }
 
@@ -205,8 +210,9 @@ impl ControlSession {
         Step::default()
     }
 
-    fn open(&mut self, _ctx: &mut Ctx) -> Step {
+    fn open(&mut self, ctx: &mut Ctx) -> Step {
         self.table = std::mem::take(&mut self.snapshot);
+        if !self.table.is_empty() { self.last_revoked_ms = ctx.now_ms; }
         self.phase = Phase::Open;
         Step { send: vec![p::c9()], close: None, events: vec![Event::Open { revocations: self.table.len() }] }
     }
@@ -221,6 +227,7 @@ impl ControlSession {
                 if !self.table.contains_key(&k) && self.table.len() >= MAX_REVOCATIONS { return self.close(); }
                 let e = self.table.entry(k).or_insert(0);
                 if until > *e { *e = until; }
+                self.last_revoked_ms = ctx.now_ms;
                 Step { events: vec![Event::Revoke { app_key_hash: k }], ..Default::default() }
             }
             Some(0x05) if b.len() == 17 => {

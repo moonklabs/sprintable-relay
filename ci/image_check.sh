@@ -26,9 +26,13 @@ case "$user" in ""|0|root|0:*|root:*) echo "FAIL: image runs as '$user'"; exit 1
 set +e; out="$(docker run --rm --read-only --cap-drop ALL "$TAG" 2>&1)"; rc=$?; set -e
 [ "$rc" = 2 ] || { echo "FAIL: expected exit 2 without RELAY_AUTHORITY, got $rc"; exit 1; }
 echo "$out" | grep -q 'RELAY_AUTHORITY' || { echo "FAIL: the message does not name RELAY_AUTHORITY: $out"; exit 1; }
+# the image listens on 0.0.0.0: without an answer to RELAY_PUBLIC it must not start (it would be a public relay without the public checks)
+set +e; out="$(docker run --rm --read-only --cap-drop ALL -e RELAY_AUTHORITY=wss://relay.test "$TAG" 2>&1)"; rc=$?; set -e
+[ "$rc" = 2 ] || { echo "FAIL: expected exit 2 on 0.0.0.0 without RELAY_PUBLIC, got $rc"; exit 1; }
+echo "$out" | grep -q 'RELAY_PUBLIC' || { echo "FAIL: the message does not name RELAY_PUBLIC: $out"; exit 1; }
 
 docker run -d --name "$NAME" --read-only --cap-drop ALL --security-opt no-new-privileges --memory 128m --pids-limit 256 \
-  -p "127.0.0.1:$PORT:8080" -p "127.0.0.1:$APORT:9090" -e RELAY_AUTHORITY=wss://relay.test \
+  -p "127.0.0.1:$PORT:8080" -p "127.0.0.1:$APORT:9090" -e RELAY_AUTHORITY=wss://relay.test -e RELAY_PUBLIC=0 \
   -e RELAY_ADMIN_ADDR=0.0.0.0:9090 -e RELAY_ADMIN_TOKEN="$ATOKEN" "$TAG" >/dev/null
 # 200 counts only when the whole answer arrived: curl must also exit 0 (a cut body is a failure, not a pass)
 ready() { code="$(curl -s -o /dev/null -w '%{http_code}' -m 3 -H "Authorization: Bearer $ATOKEN" "http://127.0.0.1:$APORT/ready")" && [ "$code" = 200 ]; }
@@ -65,6 +69,7 @@ chmod 644 "$tdir"/*.pem
 TLSPORT="${IMAGE_CHECK_TLS_PORT:-18443}"
 docker run -d --name "$NAME-tls" --read-only --cap-drop ALL --security-opt no-new-privileges --memory 128m --pids-limit 256 \
   -p "127.0.0.1:$TLSPORT:8443" -e RELAY_LISTEN=0.0.0.0:8443 -e RELAY_AUTHORITY=wss://localhost:8443 \
+  -e RELAY_PUBLIC=1 -e RELAY_REGISTER_POW_BITS=12 -e RELAY_MAX_HOSTS=4000 -e RELAY_ADMIN_TOKEN="$ATOKEN" \
   -e RELAY_TLS_CERT=/tls/crt.pem -e RELAY_TLS_KEY=/tls/key.pem -v "$tdir:/tls:ro" "$TAG" >/dev/null
 # `openssl s_client` pins the protocol version exactly (curl builds differ in what they can force); the answer must be the status line 200
 # The status of s_client itself is checked, not only the text: a handshake that dies after the first line must not pass.

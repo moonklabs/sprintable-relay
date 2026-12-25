@@ -165,6 +165,12 @@ fn a_public_relay_stops_the_start_unless_every_condition_holds() {
     let mut c = relay(); for (k, v) in good { c.env(k, v); } c.env("RELAY_LISTEN", "0.0.0.0:0");
     let (code, err) = run(c);
     assert_eq!(code, Some(2), "{err}"); assert!(err.contains("TLS"), "{err}");
+    // a listener that is not loopback must answer RELAY_PUBLIC (0 or 1): not said = refused, whatever else is set; RELAY_PUBLIC=0 starts (private network)
+    for listen in ["0.0.0.0:0", "[::]:0"] {
+        let mut c = relay(); c.env("RELAY_AUTHORITY", "wss://relay.example").env("RELAY_LISTEN", listen);
+        let (code, err) = run(c);
+        assert_eq!(code, Some(2), "{listen}: {err}"); assert!(err.contains("RELAY_PUBLIC"), "{listen}: {err}");
+    }
     // RELAY_PUBLIC is 0 or 1
     let mut c = relay(); c.env("RELAY_AUTHORITY", "wss://relay.example").env("RELAY_PUBLIC", "yes");
     let (code, err) = run(c);

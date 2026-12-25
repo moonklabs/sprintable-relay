@@ -2,18 +2,19 @@ use relay_core::host::*;
 use relay_core::ptoken::{ip_prefix, Deny, State};
 use std::cell::Cell;
 
-struct Ctl { open: bool, revoked: Vec<[u8; 32]> }
+struct Ctl { open: bool, revoked: Vec<[u8; 32]>, last: u64 }
 impl ControlView for Ctl {
     fn is_open(&self) -> bool { self.open }
     fn is_revoked(&self, k: &[u8; 32], _now: u64) -> bool { self.revoked.contains(k) }
+    fn last_revoked_ms(&self) -> u64 { self.last }
 }
-fn open() -> Ctl { Ctl { open: true, revoked: vec![] } }
+fn open() -> Ctl { Ctl { open: true, revoked: vec![], last: 0 } }
 thread_local! { static CTR: Cell<u64> = Cell::new(1); }
 fn rnd(b: &mut [u8]) { CTR.with(|c| { let mut x = c.get(); for v in b.iter_mut() { x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); *v = (x >> 33) as u8; } c.set(x); }); }
 fn k(n: u8) -> [u8; 32] { [n; 32] }
 fn req(akh: u8, mono: u64) -> AdmitReq {
     AdmitReq { now_ms: 1_000_000 + mono, mono_ms: mono, token_app_key_hash: k(akh), app_key_hash: k(akh),
-        token_exp_ms: 1_000_000 + 10_000_000, pairing_ref: [0; 32], ip: ip_prefix("10.0.0.1".parse().unwrap()) }
+        token_exp_ms: 1_000_000 + 10_000_000, token_nbf_ms: 1_000_000 - 1000, pairing_ref: [0; 32], ip: ip_prefix("10.0.0.1".parse().unwrap()) }
 }
 fn preq(pref: u8, mono: u64, addr: &str) -> AdmitReq {
     AdmitReq { token_app_key_hash: [0; 32], app_key_hash: k(99), pairing_ref: k(pref), ip: ip_prefix(addr.parse().unwrap()), ..req(99, mono) }
@@ -37,8 +38,8 @@ fn general_admission_makes_c4_with_app_key_hash_and_fresh_ids() {
 #[test]
 fn closed_control_or_revoked_key_is_refused_at_insertion() {
     let mut h = HostEntry::new(8);
-    assert_eq!(h.admit(&Ctl { open: false, revoked: vec![] }, &mut rnd, &req(1, 0)).unwrap_err(), Refuse::NotOpen);
-    let revoked = Ctl { open: true, revoked: vec![k(1)] };
+    assert_eq!(h.admit(&Ctl { open: false, revoked: vec![], last: 0 }, &mut rnd, &req(1, 0)).unwrap_err(), Refuse::NotOpen);
+    let revoked = Ctl { open: true, revoked: vec![k(1)], last: 0 };
     assert_eq!(h.admit(&revoked, &mut rnd, &req(1, 0)).unwrap_err(), Refuse::Revoked);
     assert!(h.admit(&revoked, &mut rnd, &req(2, 0)).is_ok());
     assert_eq!(h.slot_count(), 1, "refusals leave no slot");
@@ -153,7 +154,7 @@ fn pairing_refusals_do_not_consume_the_token() {
 #[test]
 fn pairing_token_is_not_subject_to_revocation_by_app_key() {
     let mut h = HostEntry::new(8);
-    let c = Ctl { open: true, revoked: vec![k(99)] };
+    let c = Ctl { open: true, revoked: vec![k(99)], last: 0 };
     assert!(h.admit(&c, &mut rnd, &preq(5, 0, "10.0.0.1")).is_ok());
 }
 
@@ -250,4 +251,26 @@ fn a_token_cannot_be_reused_between_its_lease_end_and_the_close_of_the_old_pipe(
     // once the host tick has closed the old pipe, the token is free again
     assert_eq!(h.tick(300_001), vec![g.conn_id]);
     assert!(h.admit(&open(), &mut rnd, &again).is_ok());
+}
+
+#[test]
+fn a_pairing_token_issued_before_the_hosts_last_revocation_is_void_one_issued_after_passes() {
+    let mut h = HostEntry::new(8);
+    let cut = Ctl { open: true, revoked: vec![k(1)], last: 1_000_500 };
+    // issued (nbf) before the cut, or at the same millisecond: refused, no slot, no lease taken
+    let mut before = preq(7, 0, "10.0.0.1"); before.token_nbf_ms = 1_000_400;
+    assert_eq!(h.admit(&cut, &mut rnd, &before).unwrap_err(), Refuse::Revoked);
+    let mut same = preq(7, 0, "10.0.0.1"); same.token_nbf_ms = 1_000_500;
+    assert_eq!(h.admit(&cut, &mut rnd, &same).unwrap_err(), Refuse::Revoked);
+    assert_eq!(h.slot_count(), 0, "a refusal leaves no slot");
+    // the new QR (issued after the cut) is a new token: it passes, and the same pairing reference can be used since the refused one took no lease
+    let mut after = preq(7, 0, "10.0.0.1"); after.token_nbf_ms = 1_000_501;
+    assert!(h.admit(&cut, &mut rnd, &after).is_ok());
+}
+
+#[test]
+fn a_host_that_never_cut_a_device_refuses_no_pairing_token_by_time() {
+    let mut h = HostEntry::new(8);
+    let mut r = preq(8, 0, "10.0.0.1"); r.token_nbf_ms = 0;
+    assert!(h.admit(&open(), &mut rnd, &r).is_ok(), "last = 0 means no cut: the time rule is off");
 }

@@ -137,6 +137,7 @@ fn live_c6_after_open_emits_revoke_and_c2_style_garbage_closes() {
     s.on_binary(&p::c6(&k, NOW + 9000), &mut ctx(4, &mut ok));
     let st = s.on_binary(&p::c6(&k, NOW + 1000), &mut ctx(4, &mut ok));
     assert_eq!(st.events, vec![Event::Revoke { app_key_hash: k }]); assert!(s.is_revoked(&k, NOW + 8999), "live C6 never shortens");
+    assert_eq!(s.last_revoked_ms(), NOW, "a live revocation is remembered by time (pairing tokens issued before it are void)");
     let c = [7u8; 16];
     assert_eq!(s.on_binary(&p::c5(&c), &mut ctx(4, &mut ok)).events, vec![Event::Reject { conn_id: c }]);
     assert_eq!(s.on_binary(&p::c10(&c), &mut ctx(4, &mut ok)).events, vec![Event::Paired { conn_id: c }]);
@@ -208,4 +209,11 @@ fn the_pow_step_is_read_again_when_the_signature_result_arrives() {
     let st = s.finish_c2(job.run(), &mut ctx(12, &mut never));
     assert_eq!(st.send, vec![p::c7(2, 0)]); assert_eq!(st.close, Some(CloseKind::AfterFloor));
     assert!(st.events.is_empty()); assert_eq!(s.phase(), Phase::Closed);
+}
+
+#[test]
+fn the_time_of_the_last_revocation_is_set_by_a_live_row_or_a_snapshot_with_a_live_row_only() {
+    assert_eq!(open_session(&[]).last_revoked_ms(), 0, "nothing cut: 0");
+    assert_eq!(open_session(&[([1u8; 32], NOW - 5)]).last_revoked_ms(), 0, "a row that already ended is not a cut");
+    assert_eq!(open_session(&[([1u8; 32], NOW + 5000)]).last_revoked_ms(), NOW, "a registration that carries a live row: the open time");
 }
