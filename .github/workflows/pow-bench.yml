@@ -1,0 +1,39 @@
+name: pow-bench
+# A measurement: the cost of one registration proof of work on the machine that runs it. It touches no secret, no network and nothing of the
+# repository except tools/pow_bench.mjs and relay-v1.json (see the header of the script).
+#  - the GitHub-hosted runner also runs it on a pull request that changes the script (so the copy of the solver is checked and measured);
+#  - our own Windows runner runs it ONLY by hand (workflow_dispatch): a self-hosted runner never runs the code of a pull request.
+on:
+  pull_request:
+    paths: [tools/pow_bench.mjs, .github/workflows/pow-bench.yml]
+  workflow_dispatch:
+    inputs:
+      which:
+        description: 'machine(s) to measure'
+        type: choice
+        options: [ubuntu, windows, both]
+        default: both
+permissions:
+  contents: read
+jobs:
+  ubuntu:
+    if: ${{ github.event_name == 'pull_request' || inputs.which == 'ubuntu' || inputs.which == 'both' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: '22' }
+      - run: node tools/pow_bench.mjs
+  windows:
+    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.which == 'windows' || inputs.which == 'both') }}
+    runs-on: [self-hosted, gcp-win]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: '22' }
+      - run: node tools/pow_bench.mjs
+        shell: bash
