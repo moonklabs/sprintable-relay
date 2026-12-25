@@ -188,6 +188,76 @@ fn main() {
     let mut pv_v = prevoke.clone(); pv_v[0] = 2;
     add("prevoke-ver-2", "prevoke", &pv_v, ctx_p.clone(), "bad_message", verify_prevoke(&pv_v, &aud, RPOW_BITS).map(|_| ()));
 
+    // ---------- mailbox (spec §1.9): put ticket (154 bytes), put body, take body
+    let mb_n_g: [u8; 16] = id16("mb-n_g"); let mb_addr: [u8; 16] = id16("mb-addr");
+    let mb_exp = NOW + 90_000;
+    let mb_ticket = make_mb_ticket(&host, &mb_n_g, mb_exp, &aud);
+    assert_eq!(mb_ticket.encode().len(), MB_TICKET_LEN);
+    assert!(check_mb_ticket(&mb_ticket.encode(), &aud, NOW).is_ok());
+    let mb_blob: Vec<u8> = (0..560u32).map(|i| (i * 7 + 3) as u8).collect();
+    let mb_put = mb_put_body(&mb_addr, &mb_ticket, &mb_blob);
+    assert_eq!(parse_mb_put(&mb_put).unwrap().blob, mb_blob);
+    let mb_take = mb_take_body(&mb_n_g, &mb_addr);
+    assert_eq!(parse_mb_take(&mb_take).unwrap(), MbTake { n_g: mb_n_g, addr: mb_addr });
+    let mb_blob_max = vec![0x5Au8; MB_BLOB_MAX];
+    let mb_put_max = mb_put_body(&mb_addr, &mb_ticket, &mb_blob_max);
+    assert_eq!(mb_put_max.len(), MB_PUT_MAX);
+    let mut mbneg: Vec<Value> = Vec::new();
+    {
+        let mut addm = |id: &str, kind: &str, bytes: &[u8], ctx: Value, expect: &str, got: Result<(), Reject>| {
+            assert_eq!(got.err().map(|e| e.as_word()), Some(expect), "{id}");
+            mbneg.push(json!({ "id": id, "kind": kind, "hex": h(bytes), "context": ctx, "expect": expect }));
+        };
+        let tctx = json!({ "aud_hash": h(&aud), "now_ms": NOW });
+        let tk = mb_ticket.encode();
+        let t = |b: &[u8]| check_mb_ticket(b, &aud, NOW).map(|_| ());
+        addm("mb-ticket-153-bytes", "mb_ticket", &tk[..153], tctx.clone(), "bad_message", t(&tk[..153]));
+        let mut b = tk.clone(); b.push(0);
+        addm("mb-ticket-155-bytes", "mb_ticket", &b, tctx.clone(), "bad_message", t(&b));
+        let mut b = tk.clone(); b[0] = 2;
+        addm("mb-ticket-ver-2", "mb_ticket", &b, tctx.clone(), "bad_message", t(&b));
+        let mut tt = mb_ticket.clone(); tt.sig = high_s_twin(&tt.sig);
+        addm("mb-ticket-high-s", "mb_ticket", &tt.encode(), tctx.clone(), "refused_auth", t(&tt.encode()));
+        let mut b = tk.clone(); for i in 0..32 { b[90 + i] = 0; }
+        addm("mb-ticket-sig-r-zero", "mb_ticket", &b, tctx.clone(), "refused_auth", t(&b));
+        let mut b = tk.clone(); for (i, x) in [0x30u8, 0x44, 0x02, 0x20].iter().enumerate() { b[90 + i] = *x; }
+        addm("mb-ticket-sig-der-shaped", "mb_ticket", &b, tctx.clone(), "refused_auth", t(&b));
+        let mut b = tk.clone(); b[40] ^= 1;
+        addm("mb-ticket-host-point-off-curve", "mb_ticket", &b, tctx.clone(), "refused_auth", t(&b));
+        addm("mb-ticket-other-aud", "mb_ticket", &tk, json!({ "aud_hash": h(&other_aud), "now_ms": NOW }), "refused_auth", check_mb_ticket(&tk, &other_aud, NOW).map(|_| ()));
+        let mut b = tk.clone(); b[66] ^= 1; // another n_g under the same signature
+        addm("mb-ticket-n_g-changed", "mb_ticket", &b, tctx.clone(), "refused_auth", t(&b));
+        let mut b = tk.clone(); b[89] ^= 1; // another exp_ms under the same signature
+        addm("mb-ticket-exp-changed", "mb_ticket", &b, tctx.clone(), "refused_auth", t(&b));
+        let t_past = make_mb_ticket(&host, &mb_n_g, NOW, &aud);
+        addm("mb-ticket-exp-equals-now", "mb_ticket", &t_past.encode(), tctx.clone(), "token_expired", t(&t_past.encode()));
+        let t_far = make_mb_ticket(&host, &mb_n_g, NOW + MB_TTL_MS + 1, &aud);
+        addm("mb-ticket-exp-over-120s-ahead", "mb_ticket", &t_far.encode(), tctx.clone(), "token_expired", t(&t_far.encode()));
+        // far from zero: 120.001 s ahead is refused whatever the magnitude (the rule is a subtraction, no overflow)
+        let now_big = u64::MAX - 200_000;
+        let t_ovf = make_mb_ticket(&host, &mb_n_g, now_big + MB_TTL_MS + 1, &aud);
+        addm("mb-ticket-exp-120001ms-ahead-at-huge-now", "mb_ticket", &t_ovf.encode(), json!({ "aud_hash": h(&aud), "now_ms": now_big }), "token_expired", check_mb_ticket(&t_ovf.encode(), &aud, now_big).map(|_| ()));
+        let none = json!({});
+        let pp = |b: &[u8]| parse_mb_put(b).map(|_| ());
+        addm("mb-put-trailing-byte", "mb_put", &[mb_put.clone(), vec![0]].concat(), none.clone(), "bad_message", pp(&[mb_put.clone(), vec![0]].concat()));
+        addm("mb-put-blob-one-byte-short", "mb_put", &mb_put[..mb_put.len() - 1], none.clone(), "bad_message", pp(&mb_put[..mb_put.len() - 1]));
+        let mut b = mb_put.clone(); b[0] = 2;
+        addm("mb-put-ver-2", "mb_put", &b, none.clone(), "bad_message", pp(&b));
+        let b0 = mb_put_body(&mb_addr, &mb_ticket, &[]);
+        addm("mb-put-blob-len-0", "mb_put", &b0, none.clone(), "bad_message", pp(&b0));
+        let mut b = mb_put_max.clone(); b.push(0); b[MB_PUT_FIXED - 2] = 0x04; b[MB_PUT_FIXED - 1] = 0x01;
+        addm("mb-put-blob-len-1025", "mb_put", &b, none.clone(), "bad_message", pp(&b));
+        let mut b = mb_put.clone(); b[MB_PUT_FIXED - 1] = b[MB_PUT_FIXED - 1].wrapping_add(1);
+        addm("mb-put-blob-len-field-off-by-one", "mb_put", &b, none.clone(), "bad_message", pp(&b));
+        addm("mb-put-fixed-part-only", "mb_put", &mb_put[..MB_PUT_FIXED], none.clone(), "bad_message", pp(&mb_put[..MB_PUT_FIXED]));
+        let tp = |b: &[u8]| parse_mb_take(b).map(|_| ());
+        addm("mb-take-32-bytes", "mb_take", &mb_take[..32], none.clone(), "bad_message", tp(&mb_take[..32]));
+        let mut b = mb_take.clone(); b.push(0);
+        addm("mb-take-34-bytes", "mb_take", &b, none.clone(), "bad_message", tp(&b));
+        let mut b = mb_take.clone(); b[0] = 2;
+        addm("mb-take-ver-2", "mb_take", &b, none.clone(), "bad_message", tp(&b));
+    }
+
     // ---------- authority
     let auth_pos = [("https://relay.example", "wss://relay.example"), ("wss://relay.example:443", "wss://relay.example"),
         ("wss://relay.example:8443", "wss://relay.example:8443"), ("wss://bücher.example", "wss://xn--bcher-kva.example"),
@@ -224,9 +294,15 @@ fn main() {
         { "id": "text-frame", "steps": ["any text frame on any door -> close (text_frame)"] },
         { "id": "message-65541-bytes", "steps": ["binary frame of 65541 bytes -> close (message_too_large)"] },
         { "id": "first-message-FIRST_MSG_MAX-plus-1", "steps": ["first binary message 1025 bytes while waiting -> close (message_too_large)"] },
+        { "id": "mailbox-put-then-take-once", "steps": ["POST mb/put (mb_put with a ticket from a registered host) -> 204", "POST mb/take (mb_take) -> 200 with the blob", "POST mb/take again -> 404 (the blob is gone)"] },
+        { "id": "mailbox-second-put-same-n_g", "steps": ["POST mb/put -> 204", "POST mb/put with the same n_g (same or another addr) -> 404, the first entry is unchanged", "after the first blob was taken the same ticket still gives 404 until its exp_ms passes"] },
+        { "id": "mailbox-five-wrong-then-right", "steps": ["POST mb/put -> 204", "4 x POST mb/take with a wrong addr -> 404; then the right addr -> 200 (blob)", "other n_g: 5 x wrong addr -> 404 and the offer is gone; the 6th try with the RIGHT addr -> 404"] },
+        { "id": "mailbox-expiry-120s", "steps": ["POST mb/put -> 204 at t", "POST mb/take with the right addr at t + 119.999 s -> 200", "other n_g: the same take at t + 120 s -> 404 and the entry is dropped"] },
+        { "id": "mailbox-unknown-n_g-makes-no-state", "steps": ["POST mb/take with any n_g that was never put, repeated -> 404 every time, table size unchanged, no counter moves"] },
         { "id": "restart-after-dup-push-within-120s", "steps": ["same (host_id, grant_id, req_nonce, kind) within 120 s -> delivered at most once more after a restart"] }
     ]);
 
+    let mut all_neg = neg; all_neg.extend(mbneg);
     let out = json!({
         "vector_set": "relay-v1", "spec": "v1.11+ (wire format unchanged since v1.11)", "version": 1,
         "notes": "All signatures are ECDSA P-256 / SHA-256, raw r||s, low-s, RFC 6979 deterministic. Hex everywhere. Private keys are test-only.",
@@ -236,7 +312,7 @@ fn main() {
             "nonces": { "c1": h(&n_c1), "a1": h(&n_a1) }, "conn_id": h(&conn_id), "cap": h(&cap) },
         "labels": labels,
         "layouts": { "C1": 43, "C2": 139, "C3": 16, "C4": 81, "C5": 17, "C6": 41, "C7": 4, "C8": 3, "C9": 1, "C10": 17, "A1": 42, "A2": 308,
-            "token": 178, "claim": 96, "grant_fixed": GRANT_FIXED, "prevoke": 138 },
+            "token": 178, "claim": 96, "grant_fixed": GRANT_FIXED, "prevoke": 138, "mb_ticket": MB_TICKET_LEN, "mb_put_fixed": MB_PUT_FIXED, "mb_take": MB_TAKE_LEN },
         "positive": {
             "c1": { "hex": h(&m_c1), "nonce": h(&n_c1), "relay_ms": relay_ms, "pow_bits": POW_BITS },
             "c2": { "hex": h(&m_c2), "sign_input_hex": h(&reg_sign_input(&aud, &n_c1, &ph, relay_ms)), "pow_nonce": pow_nonce,
@@ -253,9 +329,14 @@ fn main() {
             "claim_frame": { "hex": h(&claim), "sign_input_hex": h(&claim_sign_input(&aud, &conn_id, &cap)) },
             "grant": { "hex": h(&grant), "len": grant.len(), "push_token_len": push_token.len() },
             "push_request": { "hex": h(&push_req), "len": push_req.len() },
-            "prevoke": { "hex": h(&prevoke), "len": prevoke.len(), "pow_nonce": rp, "rpow_hash_hex": h(&rpow_hash(&aud, &pa, rp)), "app_digest16": h(&akh[..16]) }
+            "prevoke": { "hex": h(&prevoke), "len": prevoke.len(), "pow_nonce": rp, "rpow_hash_hex": h(&rpow_hash(&aud, &pa, rp)), "app_digest16": h(&akh[..16]) },
+            "mb_ticket": { "hex": h(&mb_ticket.encode()), "len": MB_TICKET_LEN, "n_g": h(&mb_n_g), "exp_ms": mb_exp, "now_ms": NOW,
+                           "sign_input_hex": h(&mb_ticket_sign_input(VER, &ph, &mb_n_g, mb_exp, &aud)) },
+            "mb_put": { "hex": h(&mb_put), "len": mb_put.len(), "addr": h(&mb_addr), "blob_len": mb_blob.len(), "blob_sha256": h(&sha256(&[&mb_blob])) },
+            "mb_put_max": { "hex": h(&mb_put_max), "len": mb_put_max.len(), "blob_len": MB_BLOB_MAX },
+            "mb_take": { "hex": h(&mb_take), "len": mb_take.len(), "n_g": h(&mb_n_g), "addr": h(&mb_addr) }
         },
-        "negative": neg,
+        "negative": all_neg,
         "authority": auth_json,
         "first_message": first, "c6_until": c6_cases, "scenarios": scenarios,
         "app2_pub_digest": h(&akh2)

@@ -13,7 +13,7 @@ pub const MAX_GRANT_TTL_MS: u64 = 7 * 24 * 3600 * 1000;
 pub const FIRST_MSG_LENS: [usize; 2] = [141, 51];
 pub const FIRST_MSG_MAX: usize = 1024;
 
-// ---- labels (spec §0): label || 0x00, nine of them -------------------------------------------
+// ---- labels (spec §0): label || 0x00, ten of them -------------------------------------------
 pub mod label {
     pub const REG: &[u8] = b"sprintable/relay/v1/reg\0";
     pub const TOKEN: &[u8] = b"sprintable/relay/v1/token\0";
@@ -24,9 +24,11 @@ pub mod label {
     pub const CLAIM: &[u8] = b"sprintable/relay/v1/claim\0";
     pub const PREVOKE: &[u8] = b"sprintable/relay/v1/prevoke\0";
     pub const RPOW: &[u8] = b"sprintable/relay/v1/rpow\0";
-    pub const ALL: [(&str, &[u8]); 9] = [
+    /// mailbox put ticket (spec §1.9): the app contract's `mailbox_put` kind is this label
+    pub const MBPUT: &[u8] = b"sprintable/relay/v1/mbput\0";
+    pub const ALL: [(&str, &[u8]); 10] = [
         ("reg", REG), ("token", TOKEN), ("app", APP), ("push", PUSH), ("pgrant", PGRANT),
-        ("pow", POW), ("claim", CLAIM), ("prevoke", PREVOKE), ("rpow", RPOW),
+        ("pow", POW), ("claim", CLAIM), ("prevoke", PREVOKE), ("rpow", RPOW), ("mbput", MBPUT),
     ];
 }
 
@@ -441,4 +443,81 @@ mod tests {
             assert!(normalize_authority(bad).is_err(), "{bad}");
         }
     }
+}
+
+
+// ---- mailbox (spec §1.9): put_ticket, put body, take body --------------------------------------------------
+/// `ver ‖ pubH_raw ‖ n_g ‖ exp_ms ‖ sigM`
+pub const MB_TICKET_LEN: usize = 154;
+/// `ver ‖ addr ‖ ticket ‖ blob_len(u16)`: the fixed part of a put body; the blob follows
+pub const MB_PUT_FIXED: usize = 1 + 16 + MB_TICKET_LEN + 2;
+pub const MB_BLOB_MAX: usize = 1024;
+pub const MB_PUT_MAX: usize = MB_PUT_FIXED + MB_BLOB_MAX;
+/// `ver ‖ n_g ‖ addr`
+pub const MB_TAKE_LEN: usize = 1 + 16 + 16;
+/// a ticket ends at most this long after the relay time it is checked at; an entry lives this long from the put
+pub const MB_TTL_MS: u64 = 120_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MbTicket { pub ver: u8, pub pub_h: [u8; 65], pub n_g: [u8; 16], pub exp_ms: u64, pub sig: [u8; 64] }
+impl MbTicket {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut v = Vec::with_capacity(MB_TICKET_LEN);
+        v.push(self.ver); v.extend_from_slice(&self.pub_h); v.extend_from_slice(&self.n_g);
+        v.extend_from_slice(&self.exp_ms.to_be_bytes()); v.extend_from_slice(&self.sig);
+        v
+    }
+    pub fn parse(b: &[u8]) -> Result<MbTicket, Reject> {
+        if b.len() != MB_TICKET_LEN || b[0] != VER { return Err(Reject::BadMessage); }
+        Ok(MbTicket { ver: b[0], pub_h: b[1..66].try_into().unwrap(), n_g: b[66..82].try_into().unwrap(),
+            exp_ms: u64::from_be_bytes(b[82..90].try_into().unwrap()), sig: b[90..154].try_into().unwrap() })
+    }
+    pub fn host_id(&self) -> [u8; 32] { host_id(&self.pub_h) }
+}
+/// `label.mbput ‖ ver ‖ pubH_raw ‖ n_g ‖ u64(exp_ms) ‖ aud_hash` (the address is not signed: the phone picks the code after the ticket exists)
+pub fn mb_ticket_sign_input(ver: u8, pub_h: &[u8; 65], n_g: &[u8; 16], exp_ms: u64, aud: &[u8; 32]) -> Vec<u8> {
+    sign_input(label::MBPUT, &[&[ver], pub_h, n_g, &exp_ms.to_be_bytes(), aud])
+}
+pub fn make_mb_ticket(sk: &SigningKey, n_g: &[u8; 16], exp_ms: u64, aud: &[u8; 32]) -> MbTicket {
+    let pub_h = pub_raw(sk);
+    let sig = sign_low_s(sk, &mb_ticket_sign_input(VER, &pub_h, n_g, exp_ms, aud));
+    MbTicket { ver: VER, pub_h, n_g: *n_g, exp_ms, sig }
+}
+/// The signature check alone (curve point, low s, signature over this relay's `aud_hash`).
+pub fn verify_mb_ticket(t: &MbTicket, aud: &[u8; 32]) -> Result<(), Reject> {
+    verify_low_s(&t.pub_h, &mb_ticket_sign_input(t.ver, &t.pub_h, &t.n_g, t.exp_ms, aud), &t.sig)
+}
+/// A ticket is usable now when `now < exp_ms <= now + 120 s`, written as a subtraction so no u64 can overflow.
+pub fn mb_ticket_time_ok(now_ms: u64, exp_ms: u64) -> bool {
+    exp_ms > now_ms && exp_ms - now_ms <= MB_TTL_MS
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MbPut { pub addr: [u8; 16], pub ticket: MbTicket, pub blob: Vec<u8> }
+/// Exact consumption: `len == 173 + blob_len`, `blob_len` in 1..=1024, `ver == 1`, no byte left over.
+pub fn parse_mb_put(b: &[u8]) -> Result<MbPut, Reject> {
+    if b.len() < MB_PUT_FIXED + 1 || b.len() > MB_PUT_MAX || b[0] != VER { return Err(Reject::BadMessage); }
+    let blob_len = u16::from_be_bytes([b[MB_PUT_FIXED - 2], b[MB_PUT_FIXED - 1]]) as usize;
+    if blob_len == 0 || blob_len > MB_BLOB_MAX || b.len() != MB_PUT_FIXED + blob_len { return Err(Reject::BadMessage); }
+    Ok(MbPut { addr: b[1..17].try_into().unwrap(), ticket: MbTicket::parse(&b[17..17 + MB_TICKET_LEN])?, blob: b[MB_PUT_FIXED..].to_vec() })
+}
+pub fn mb_put_body(addr: &[u8; 16], ticket: &MbTicket, blob: &[u8]) -> Vec<u8> {
+    let mut v = vec![VER]; v.extend_from_slice(addr); v.extend_from_slice(&ticket.encode());
+    v.extend_from_slice(&(blob.len() as u16).to_be_bytes()); v.extend_from_slice(blob);
+    v
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MbTake { pub n_g: [u8; 16], pub addr: [u8; 16] }
+pub fn parse_mb_take(b: &[u8]) -> Result<MbTake, Reject> {
+    if b.len() != MB_TAKE_LEN || b[0] != VER { return Err(Reject::BadMessage); }
+    Ok(MbTake { n_g: b[1..17].try_into().unwrap(), addr: b[17..33].try_into().unwrap() })
+}
+pub fn mb_take_body(n_g: &[u8; 16], addr: &[u8; 16]) -> Vec<u8> { let mut v = vec![VER]; v.extend_from_slice(n_g); v.extend_from_slice(addr); v }
+/// Shape, then time, then signature: the full ticket check as one function (the vectors use it; the server runs the same steps
+/// in the same order but looks the host up between time and signature).
+pub fn check_mb_ticket(b: &[u8], aud: &[u8; 32], now_ms: u64) -> Result<MbTicket, Reject> {
+    let t = MbTicket::parse(b)?;
+    if !mb_ticket_time_ok(now_ms, t.exp_ms) { return Err(Reject::TokenExpired); }
+    verify_mb_ticket(&t, aud)?;
+    Ok(t)
 }

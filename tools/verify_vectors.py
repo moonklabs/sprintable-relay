@@ -101,6 +101,23 @@ def run(path):
         if leading_zero_bits(sha(lab["rpow"], aud, pa, u64(pn))) < bits: bad("pow_invalid")
         verify(pa, sig_in("prevoke", b"\x01", aud, pa, u64(pn)), sg)
 
+    # mailbox (spec §1.9): put_ticket 154 bytes = ver(1) pubH(65) n_g(16) exp_ms(8) sigM(64); sigM signs
+    # label.mbput || ver || pubH || n_g || u64(exp_ms) || aud_hash; valid while now < exp <= now + 120 s
+    def v_mb_ticket(b, aud, now):
+        if len(b) != 154 or b[0] != 1: bad("bad_message")
+        ph, n_g, exp, sg = b[1:66], b[66:82], int.from_bytes(b[82:90], "big"), b[90:154]
+        try: ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), ph)
+        except ValueError: bad("refused_auth")
+        if not (now < exp and exp - now <= 120_000): bad("token_expired")
+        verify(ph, sig_in("mbput", b[:1], ph, n_g, u64(exp), aud), sg)
+        return ph, n_g
+    def v_mb_put(b):
+        if len(b) < 174 or b[0] != 1: bad("bad_message")
+        n = int.from_bytes(b[171:173], "big")
+        if not 1 <= n <= 1024 or len(b) != 173 + n: bad("bad_message")
+    def v_mb_take(b):
+        if len(b) != 33 or b[0] != 1: bad("bad_message")
+
     P = v["positive"]
     nonce1, nonce_a1, conn_id, cap = (H(fx["nonces"]["c1"]), H(fx["nonces"]["a1"]), H(fx["conn_id"]), H(fx["cap"]))
     host_pub = H(fx["keys"]["host"]["pub_raw"]); host_id = sha(host_pub)
@@ -112,6 +129,16 @@ def run(path):
     v_claim(H(P["claim_frame"]["hex"]), host_pub, aud, conn_id, cap)
     v_grant(H(P["grant"]["hex"]), aud, now)
     v_prevoke(H(P["prevoke"]["hex"]), aud, fx["rpow_bits"])
+    # mailbox positives: the ticket verifies, the put body carries exactly that ticket and the blob it says, the take body names the same n_g
+    mt = H(P["mb_ticket"]["hex"]); assert len(mt) == L["mb_ticket"] == 154
+    ph_mb, ng_mb = v_mb_ticket(mt, aud, P["mb_ticket"]["now_ms"])
+    assert ph_mb == host_pub and ng_mb == H(P["mb_ticket"]["n_g"]) and int.from_bytes(mt[82:90], "big") == P["mb_ticket"]["exp_ms"]
+    assert H(P["mb_ticket"]["sign_input_hex"]) == sig_in("mbput", b"\x01", host_pub, ng_mb, u64(P["mb_ticket"]["exp_ms"]), aud)
+    mp = H(P["mb_put"]["hex"]); v_mb_put(mp); assert L["mb_put_fixed"] == 173
+    assert mp[17:171] == mt and mp[1:17] == H(P["mb_put"]["addr"]) and sha(mp[173:]) == H(P["mb_put"]["blob_sha256"]) and len(mp) - 173 == P["mb_put"]["blob_len"]
+    mpm = H(P["mb_put_max"]["hex"]); v_mb_put(mpm); assert len(mpm) == 173 + 1024
+    mk = H(P["mb_take"]["hex"]); v_mb_take(mk); assert L["mb_take"] == 33
+    assert mk[1:17] == ng_mb and mk[17:33] == H(P["mb_take"]["addr"]) == mp[1:17]
     for k in ("token_general", "token_pairing"):
         assert sha(H(P[k]["hex"])) == H(P[k]["sha256"])
     # v1.11: C4 on a pairing connection carries pairing_ref = SHA-256(token without sigT), not zeros
@@ -127,6 +154,9 @@ def run(path):
             elif kind == "claim": v_claim(b, H(c["host_pub"]), H(c["aud_hash"]), H(c["conn_id"]), H(c["expected_cap"]))
             elif kind == "grant": v_grant(b, H(c["aud_hash"]), c["now_ms"])
             elif kind == "prevoke": v_prevoke(b, H(c["aud_hash"]), c["rpow_bits"])
+            elif kind == "mb_ticket": v_mb_ticket(b, H(c["aud_hash"]), c["now_ms"])
+            elif kind == "mb_put": v_mb_put(b)
+            elif kind == "mb_take": v_mb_take(b)
             else: raise SystemExit(f"unknown kind {kind}")
         except Rej as r:
             assert str(r) == n["expect"], (n["id"], str(r), n["expect"])
